@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Packaged by android/build.sh (aapt2, no Gradle). The package name must match
+     config::ANDROID_PACKAGE, which locates the app's private files directory. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="app.talaria"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+
+    <uses-sdk
+        android:minSdkVersion="26"
+        android:targetSdkVersion="35" />
+
+    <!-- The backend's /api/ws socket and HTTP sign-in. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- usesCleartextTraffic: backends are usually plain http:// / ws:// on a LAN or tailnet. -->
+    <application
+        android:label="Talaria"
+        android:icon="@mipmap/ic_launcher"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:usesCleartextTraffic="true"
+        android:hasCode="true">
+        <activity
+            android:name="dev.rune.RuneActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustNothing"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="talaria" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <provider
+            android:name="dev.rune.RuneClipboardProvider"
+            android:authorities="app.talaria.rune.clipboard"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

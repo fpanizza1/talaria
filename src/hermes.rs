@@ -1,0 +1,1271 @@
+//! The Hermes side of the client: sessions, transcripts, and the JSON-RPC conversation with
+//! the backend's `tui_gateway` (the same surface Hermes Desktop and the dashboard use).
+//!
+//! Requests carry numeric ids and are remembered in `pending` until their reply arrives.
+//! Notifications arrive as `{"method": "event", "params": {"type", "session_id", "payload"}}`
+//! and are routed by the *runtime* session id that `session.resume` / `session.create` hand out;
+//! `runtime` maps those back to the stored ids the session list uses.
+
+use std::collections::HashMap;
+
+use rune::TextEdit;
+use serde_json::{Value, json};
+
+use crate::net::{Inbound, Net};
+
+/// The key of the not-yet-created chat that "New chat" opens.
+pub const DRAFT: &str = "";
+
+#[derive(Clone, Debug)]
+pub struct SessionRow {
+    /// The stored session id.
+    pub id: String,
+    pub title: String,
+    pub preview: String,
+    /// The channel the conversation came in on: `telegram`, `discord`, `cli`, `gui`, ….
+    pub source: String,
+    /// When it started (Unix seconds), the order of last resort.
+    pub started_at: f64,
+    pub message_count: u64,
+}
+
+impl SessionRow {
+    pub fn display_title(&self) -> &str {
+        if !self.title.trim().is_empty() {
+            self.title.trim()
+        } else if !self.preview.trim().is_empty() {
+            self.preview.trim()
+        } else {
+            "Untitled"
+        }
+    }
+}
+
+/// A provider the backend has credentials for, and its models.
+#[derive(Clone, Debug)]
+pub struct Provider {
+    pub slug: String,
+    pub name: String,
+    pub models: Vec<String>,
+}
+
+/// The model picker's inventory (`model.options`).
+#[derive(Default)]
+pub struct Models {
+    pub providers: Vec<Provider>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// The profile's default `(provider, model)`: what a new chat starts on.
+    pub default: Option<(String, String)>,
+}
+
+/// A channel's display name.
+pub fn channel_label(source: &str) -> String {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "" | "unknown" => "Other".into(),
+        "cli" => "CLI".into(),
+        "tui" => "Terminal".into(),
+        "gui" | "desktop" => "Desktop".into(),
+        "webui" | "web" | "dashboard" => "Web".into(),
+        "api" | "api_server" => "API".into(),
+        "acp" => "Editor (ACP)".into(),
+        "sms" => "SMS".into(),
+        "whatsapp" => "WhatsApp".into(),
+        "imessage" => "iMessage".into(),
+        other => {
+            let mut s = other.replace(['_', '-'], " ");
+            if let Some(first) = s.get_mut(0..1) {
+                first.make_ascii_uppercase();
+            }
+            s
+        }
+    }
+}
+
+pub enum Item {
+    User(String),
+    Assistant { text: String, streaming: bool },
+    Tool { id: String, name: String, context: String, summary: String, done: bool },
+    Notice(String),
+    Error(String),
+    Approval(Approval),
+    Clarify(Clarify),
+}
+
+pub struct Approval {
+    pub request: Value,
+    pub command: String,
+    pub description: String,
+    pub choices: Vec<String>,
+    /// The choice sent, or why the request went away.
+    pub outcome: Option<String>,
+}
+
+pub struct Clarify {
+    pub request: Value,
+    pub questions: Vec<Question>,
+    pub outcome: Option<String>,
+}
+
+pub struct Question {
+    pub qid: String,
+    pub text: String,
+    pub choices: Vec<String>,
+    pub answer: TextEdit,
+}
+
+#[derive(Default)]
+pub struct Chat {
+    pub runtime_id: Option<String>,
+    pub items: Vec<Item>,
+    pub loading: bool,
+    pub running: bool,
+    /// "Thinking…", a status line from the agent, or none.
+    pub activity: Option<String>,
+    pub unread: bool,
+    /// Text typed before the session was live, sent once it is.
+    queued: Vec<String>,
+    /// The model this chat runs on, `(provider, model)`, as the backend last reported it.
+    pub model: Option<(String, String)>,
+}
+
+impl Chat {
+    pub fn needs_attention(&self) -> bool {
+        self.items.iter().any(|i| match i {
+            Item::Approval(a) => a.outcome.is_none(),
+            Item::Clarify(c) => c.outcome.is_none(),
+            _ => false,
+        })
+    }
+
+    fn seal_assistant(&mut self) {
+        if let Some(Item::Assistant { streaming, .. }) = self.items.last_mut() {
+            *streaming = false;
+        }
+    }
+
+    fn streamed_this_turn(&self) -> bool {
+        for item in self.items.iter().rev() {
+            match item {
+                Item::User(_) => return false,
+                Item::Assistant { text, .. } if !text.is_empty() => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Conn {
+    /// No backend configured.
+    Idle,
+    Connecting { attempt: u32, last_error: Option<String> },
+    Connected,
+    /// Gave up: an auth refusal, or the user stopped it.
+    Failed(String),
+}
+
+enum Pending {
+    List,
+    Resume(String),
+    Create,
+    Submit(String),
+    /// A lightweight resume (no history) so a chat that isn't open can be renamed.
+    TitleResume { id: String, title: String },
+    Title(String),
+    Archive { archived: bool },
+    Search(String),
+    ModelOptions,
+    /// `config.set model` for a chat: what it was before (to undo a refusal), and whether the
+    /// chat's queued first message waits for it (a new chat's pick lands before its first turn).
+    ModelSet { chat: String, before: Option<(String, String)>, flush: bool },
+    /// A page of `/api/sessions`, for each chat's last activity time.
+    Activity(usize),
+    CronList,
+    CronAct(String),
+    CronAdd,
+    CronRun(String),
+    Ignore,
+}
+
+/// A banner at the foot of the sidebar: what just happened, or what went wrong.
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    /// A chat that "Undo" un-archives.
+    pub undo_archive: Option<String>,
+}
+
+/// A full-text search hit from the backend.
+pub struct SearchHit {
+    pub id: String,
+    pub title: String,
+    pub snippet: String,
+    pub source: String,
+}
+
+pub struct CronJob {
+    pub id: String,
+    pub name: String,
+    pub schedule: String,
+    pub prompt: String,
+    pub deliver: String,
+    pub enabled: bool,
+    pub next_run: String,
+    pub last_run: String,
+    pub last_status: String,
+    pub last_error: String,
+}
+
+#[derive(Default)]
+pub struct Cron {
+    pub jobs: Vec<CronJob>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Jobs with an action on the wire.
+    pub busy: Vec<String>,
+    /// Bumped when a new job is created, so the form can clear itself.
+    pub added: u64,
+    pub adding: bool,
+    pub add_error: Option<String>,
+}
+
+pub struct Hermes {
+    net: Net,
+    next_id: u64,
+    pending: HashMap<u64, Pending>,
+    pub conn: Conn,
+    /// Most recent first, as the backend orders them (by last activity).
+    pub sessions: Vec<SessionRow>,
+    /// Each chat's last real activity (Unix seconds): its last message, or a turn seen here.
+    activity: HashMap<String, f64>,
+    /// Message counts at the last listing, to notice chats that got new messages.
+    seen_counts: HashMap<String, u64>,
+    pub listed_once: bool,
+    pub chats: HashMap<String, Chat>,
+    runtime: HashMap<String, String>,
+    pub selected: Option<String>,
+    list_inflight: bool,
+    list_dirty: bool,
+    /// Runtime ids of chats resumed only to be renamed (their history isn't loaded).
+    title_runtime: HashMap<String, String>,
+    pub toast: Option<Toast>,
+    /// The query the current results answer, and the hits.
+    pub search_query: String,
+    pub search_hits: Vec<SearchHit>,
+    pub searching: bool,
+    pub cron: Cron,
+    pub models: Models,
+    /// The model picked for the next new chat, before it exists.
+    pub draft_model: Option<(String, String)>,
+    /// System notifications to post (when the window isn't focused): chat id, title, body.
+    pub notices: Vec<(String, String, String)>,
+}
+
+impl Hermes {
+    pub fn new(net: Net) -> Hermes {
+        Hermes {
+            net,
+            next_id: 1,
+            pending: HashMap::new(),
+            conn: Conn::Idle,
+            sessions: Vec::new(),
+            activity: HashMap::new(),
+            seen_counts: HashMap::new(),
+            listed_once: false,
+            chats: HashMap::new(),
+            runtime: HashMap::new(),
+            selected: None,
+            list_inflight: false,
+            list_dirty: false,
+            title_runtime: HashMap::new(),
+            toast: None,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            searching: false,
+            cron: Cron::default(),
+            models: Models::default(),
+            draft_model: None,
+            notices: Vec::new(),
+        }
+    }
+
+    pub fn net(&self) -> &Net { &self.net }
+
+    /// The id of the last request sent (headless scenes reply to it).
+    #[allow(dead_code)]
+    pub fn last_id(&self) -> u64 { self.next_id - 1 }
+
+    /// Requests still waiting for an answer (headless scenes reply to them).
+    #[allow(dead_code)]
+    pub fn pending_ids(&self) -> Vec<u64> { self.pending.keys().copied().collect() }
+
+    fn call(&mut self, method: &str, params: Value, why: Pending) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending.insert(id, why);
+        self.net.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    fn respond(&self, request: &Value, result: Value) {
+        self.net.send(&json!({"jsonrpc": "2.0", "id": request, "result": result}));
+    }
+
+    pub fn current(&self) -> Option<&Chat> { self.chats.get(self.selected.as_deref().unwrap_or(DRAFT)) }
+
+    pub fn row(&self, id: &str) -> Option<&SessionRow> { self.sessions.iter().find(|r| r.id == id) }
+
+    // ---------------------------------------------------------------- user actions
+
+    pub fn refresh_list(&mut self) {
+        if self.conn != Conn::Connected {
+            return;
+        }
+        if self.list_inflight {
+            self.list_dirty = true;
+            return;
+        }
+        self.list_inflight = true;
+        self.call("session.list", json!({"limit": 300}), Pending::List);
+    }
+
+    pub fn select(&mut self, id: Option<String>) {
+        self.selected = id.clone();
+        let Some(id) = id else {
+            self.chats.entry(DRAFT.into()).or_default();
+            return;
+        };
+        let chat = self.chats.entry(id.clone()).or_default();
+        chat.unread = false;
+        if chat.runtime_id.is_none() && !chat.loading {
+            self.resume(&id);
+        }
+    }
+
+    fn resume(&mut self, id: &str) {
+        if self.conn != Conn::Connected {
+            return;
+        }
+        if let Some(chat) = self.chats.get_mut(id) {
+            chat.loading = true;
+        }
+        self.call("session.resume", json!({"session_id": id}), Pending::Resume(id.to_owned()));
+    }
+
+    pub fn send(&mut self, text: String) {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let key = self.selected.clone().unwrap_or_default();
+        let chat = self.chats.entry(key.clone()).or_default();
+        chat.items.push(Item::User(text.clone()));
+        chat.running = true;
+        chat.activity = Some("Sending…".into());
+        if let Some(rt) = chat.runtime_id.clone() {
+            self.call("prompt.submit", json!({"session_id": rt, "text": text}), Pending::Submit(key.clone()));
+            self.bump(&key);
+            return;
+        }
+        chat.queued.push(text);
+        if key == DRAFT {
+            // The first message of a new chat creates the session, then is submitted to it.
+            if !self.pending.values().any(|p| matches!(p, Pending::Create)) && self.conn == Conn::Connected {
+                self.call("session.create", json!({}), Pending::Create);
+            }
+        } else if !chat.loading {
+            self.resume(&key);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        let Some(chat) = self.current() else { return };
+        if let Some(rt) = chat.runtime_id.clone() {
+            self.call("session.interrupt", json!({"session_id": rt}), Pending::Ignore);
+        }
+    }
+
+    pub fn answer_approval(&mut self, chat: &str, index: usize, choice: &str) {
+        let Some(Item::Approval(a)) = self.chats.get_mut(chat).and_then(|c| c.items.get_mut(index)) else { return };
+        if a.outcome.is_some() {
+            return;
+        }
+        a.outcome = Some(choice.to_owned());
+        let request = a.request.clone();
+        self.respond(&request, json!({"choice": choice}));
+    }
+
+    pub fn answer_clarify(&mut self, chat: &str, index: usize, skip: bool) {
+        let Some(Item::Clarify(c)) = self.chats.get_mut(chat).and_then(|c| c.items.get_mut(index)) else { return };
+        if c.outcome.is_some() {
+            return;
+        }
+        let request = c.request.clone();
+        if skip {
+            c.outcome = Some("skipped".into());
+            self.respond(&request, json!({"outcome": "cancelled"}));
+            return;
+        }
+        let answers: serde_json::Map<String, Value> =
+            c.questions.iter().map(|q| (q.qid.clone(), Value::String(q.answer.text.trim().to_owned()))).collect();
+        c.outcome = Some("answered".into());
+        self.respond(&request, json!({"answers": answers, "outcome": "submitted"}));
+    }
+
+    // ------------------------------------------------------------ rename, archive, search
+
+    pub fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toast = Some(Toast { text: text.into(), error, undo_archive: None });
+    }
+
+    /// Renames a chat: `session.title` on its live session, resuming it lightly first if needed.
+    pub fn rename(&mut self, id: &str, title: &str) {
+        let title = title.trim().to_owned();
+        if title.is_empty() || self.row(id).is_some_and(|r| r.title == title) {
+            return;
+        }
+        if let Some(row) = self.sessions.iter_mut().find(|r| r.id == id) {
+            row.title = title.clone();
+        }
+        let rt = self.chats.get(id).and_then(|c| c.runtime_id.clone()).or_else(|| self.title_runtime.get(id).cloned());
+        match rt {
+            Some(rt) => {
+                self.call("session.title", json!({"session_id": rt, "title": title}), Pending::Title(id.to_owned()));
+            }
+            None => {
+                self.call(
+                    "session.resume",
+                    json!({"session_id": id, "lazy": true, "omit_messages": true}),
+                    Pending::TitleResume { id: id.to_owned(), title },
+                );
+            }
+        }
+    }
+
+    /// Archives (hides, keeping its messages) or restores a chat.
+    pub fn set_archived(&mut self, id: &str, archived: bool) {
+        self.call("session.archive", json!({"session_id": id, "archived": archived}), Pending::Archive { archived });
+        if archived {
+            let title = self.row(id).map(|r| r.display_title().to_owned()).unwrap_or_default();
+            self.sessions.retain(|r| r.id != id);
+            self.search_hits.retain(|h| h.id != id);
+            if self.selected.as_deref() == Some(id) {
+                self.select(None);
+            }
+            self.toast = Some(Toast { text: format!("Archived \u{201c}{title}\u{201d}"), error: false, undo_archive: Some(id.to_owned()) });
+        } else {
+            self.toast = None;
+        }
+    }
+
+    /// Full-text search over every chat's messages (debounced; the newest query wins).
+    pub fn search(&mut self, query: &str) {
+        let q = query.trim().to_owned();
+        if q.chars().count() < 2 || self.conn != Conn::Connected {
+            self.search_hits.clear();
+            self.search_query.clear();
+            self.searching = false;
+            return;
+        }
+        let mut url = url::Url::parse("http://x/api/sessions/search").unwrap();
+        url.query_pairs_mut().append_pair("q", &q).append_pair("limit", "30");
+        let path = format!("{}?{}", url.path(), url.query().unwrap_or(""));
+        self.searching = true;
+        self.http("GET", path, None, Pending::Search(q), Some(std::time::Duration::from_millis(250)));
+    }
+
+    fn http(&mut self, method: &'static str, path: String, body: Option<Value>, why: Pending, debounce: Option<std::time::Duration>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending.insert(id, why);
+        self.net.http(id, method, path, body, debounce);
+    }
+
+    // ------------------------------------------------------------ scheduled tasks
+
+    pub fn cron_refresh(&mut self) {
+        if self.conn != Conn::Connected || self.cron.loading {
+            return;
+        }
+        self.cron.loading = true;
+        self.call("cron.manage", json!({"action": "list", "include_disabled": true}), Pending::CronList);
+    }
+
+    /// `pause`, `resume` or `remove`.
+    pub fn cron_act(&mut self, action: &str, job: &str) {
+        self.cron.busy.push(job.to_owned());
+        self.call("cron.manage", json!({"action": action, "name": job}), Pending::CronAct(job.to_owned()));
+    }
+
+    pub fn cron_add(&mut self, name: &str, schedule: &str, prompt: &str, deliver: &str) {
+        self.cron.adding = true;
+        self.cron.add_error = None;
+        let mut p = json!({"action": "add", "name": name.trim(), "schedule": schedule.trim(), "prompt": prompt.trim()});
+        if !deliver.trim().is_empty() {
+            p["deliver"] = json!(deliver.trim());
+        }
+        self.call("cron.manage", p, Pending::CronAdd);
+    }
+
+    /// Runs a job now, through the gateway (so it delivers where the job says).
+    pub fn cron_run(&mut self, job: &str) {
+        self.cron.busy.push(job.to_owned());
+        let path = format!("/api/cron/jobs/{}/trigger", url::form_urlencoded::byte_serialize(job.as_bytes()).collect::<String>());
+        self.http("POST", path, None, Pending::CronRun(job.to_owned()), None);
+    }
+
+    /// Moves a session to the top: it is now the most recently active.
+    /// Something happened in this chat (a message sent, a turn started or finished): it's the most recent.
+    fn bump(&mut self, id: &str) {
+        self.activity.insert(id.to_owned(), now());
+        self.sort_sessions();
+    }
+
+    /// Most recent activity first. The backend's own order (`last_active`) also moves a chat up
+    /// when it is merely opened, so the list is ordered here: by the last message's time from the
+    /// REST listing, then by what this client sees happen. Stable, so ties keep the backend's order.
+    fn sort_sessions(&mut self) {
+        let key = |r: &SessionRow| self.activity.get(&r.id).copied().unwrap_or(r.started_at);
+        let mut rows = std::mem::take(&mut self.sessions);
+        rows.sort_by(|a, b| key(b).total_cmp(&key(a)));
+        self.sessions = rows;
+    }
+
+    /// The providers and models to pick from (the backend caches the inventory for an hour).
+    pub fn load_models(&mut self) {
+        if self.conn != Conn::Connected || self.models.loading {
+            return;
+        }
+        self.models.loading = true;
+        self.call("model.options", json!({}), Pending::ModelOptions);
+    }
+
+    /// The model the selected chat runs on, or a new chat will: `(provider, model)`.
+    pub fn current_model(&self) -> Option<(String, String)> {
+        match self.selected.as_deref() {
+            None | Some(DRAFT) => self.draft_model.clone().or_else(|| self.models.default.clone()),
+            Some(id) => self.chats.get(id).and_then(|c| c.model.clone()),
+        }
+    }
+
+    /// Switches the selected chat's model, for this chat only (`--session`: the profile's
+    /// default stays as it is). Before a new chat exists, the pick waits for it.
+    pub fn pick_model(&mut self, provider: &str, model: &str) {
+        let pick = (provider.to_owned(), model.to_owned());
+        match self.selected.clone() {
+            None => self.draft_model = Some(pick),
+            Some(id) if id == DRAFT => self.draft_model = Some(pick),
+            Some(id) => {
+                if self.chats.get(&id).and_then(|c| c.runtime_id.as_ref()).is_none() {
+                    return self.toast("This chat is still opening; pick again in a moment", true);
+                }
+                self.set_model(&id, pick, false);
+            }
+        }
+    }
+
+    fn set_model(&mut self, chat: &str, (provider, model): (String, String), flush: bool) {
+        let Some(c) = self.chats.get_mut(chat) else { return };
+        let Some(rt) = c.runtime_id.clone() else { return };
+        let before = c.model.replace((provider.clone(), model.clone()));
+        self.call(
+            "config.set",
+            json!({"session_id": rt, "key": "model", "value": format!("{model} --provider {provider} --session")}),
+            Pending::ModelSet { chat: chat.to_owned(), before, flush },
+        );
+    }
+
+    /// The last message's time for every chat (REST only: the socket's `session.list` lacks it),
+    /// 100 per page, up to the 300 the socket lists.
+    fn load_activity(&mut self, offset: usize) {
+        let path = format!("/api/sessions?limit=100&offset={offset}&order=recent");
+        self.http("GET", path, None, Pending::Activity(offset), None);
+    }
+
+    // ---------------------------------------------------------------- network input
+
+    /// Applies one event from the network thread. Returns whether anything visible changed.
+    pub fn on_inbound(&mut self, ev: Inbound) -> bool {
+        match ev {
+            Inbound::Connecting { attempt } => {
+                let last_error = match &self.conn {
+                    Conn::Connecting { last_error, .. } => last_error.clone(),
+                    _ => None,
+                };
+                self.conn = Conn::Connecting { attempt, last_error };
+            }
+            Inbound::Connected => {
+                self.conn = Conn::Connected;
+                self.pending.clear();
+                self.list_inflight = false;
+                // A new socket has no live sessions attached: every chat resumes again.
+                self.runtime.clear();
+                self.title_runtime.clear();
+                self.cron.loading = false;
+                self.cron.busy.clear();
+                self.searching = false;
+                for chat in self.chats.values_mut() {
+                    chat.runtime_id = None;
+                    chat.loading = false;
+                }
+                self.call("client.capabilities", json!({"server_requests": true}), Pending::Ignore);
+                self.refresh_list();
+                self.load_activity(0);
+                self.models.loading = false;
+                self.load_models();
+                if let Some(id) = self.selected.clone() {
+                    self.resume(&id);
+                }
+                if self.cron.loaded {
+                    self.cron_refresh();
+                }
+            }
+            Inbound::Disconnected { reason, retry_in } => {
+                self.conn = match retry_in {
+                    Some(_) => Conn::Connecting { attempt: 0, last_error: Some(reason) },
+                    None => Conn::Failed(reason),
+                };
+                for chat in self.chats.values_mut() {
+                    chat.running = false;
+                    chat.activity = None;
+                    chat.seal_assistant();
+                }
+            }
+            Inbound::Frame(v) => self.on_frame(v),
+            Inbound::Http { id, result } => {
+                let Some(why) = self.pending.remove(&id) else { return false };
+                match result {
+                    None => return false, // superseded by a newer search
+                    Some(Ok(v)) => self.on_result(why, v),
+                    Some(Err(e)) => self.on_error(why, e),
+                }
+            }
+        }
+        true
+    }
+
+    fn on_frame(&mut self, v: Value) {
+        let method = v.get("method").and_then(Value::as_str);
+        match (method, v.get("id")) {
+            (Some("event"), _) => {
+                if let Some(p) = v.get("params") {
+                    self.on_event(p);
+                }
+            }
+            (Some(m), Some(id)) => self.on_server_request(m, id.clone(), v.get("params").cloned().unwrap_or(Value::Null)),
+            (None, Some(id)) => {
+                let Some(id) = id.as_u64() else { return };
+                let Some(why) = self.pending.remove(&id) else { return };
+                match v.get("error") {
+                    Some(err) => {
+                        let msg = err.get("message").and_then(Value::as_str).unwrap_or("request failed").to_owned();
+                        self.on_error(why, msg);
+                    }
+                    None => self.on_result(why, v.get("result").cloned().unwrap_or(Value::Null)),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_result(&mut self, why: Pending, r: Value) {
+        match why {
+            Pending::List => {
+                self.list_inflight = false;
+                self.listed_once = true;
+                let rows = r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+                self.sessions = rows
+                    .iter()
+                    .filter_map(|row| {
+                        Some(SessionRow {
+                            id: row.get("id")?.as_str()?.to_owned(),
+                            title: str_of(row, "title"),
+                            preview: str_of(row, "preview"),
+                            source: str_of(row, "source"),
+                            started_at: row.get("started_at").and_then(Value::as_f64).unwrap_or(0.0),
+                            message_count: row.get("message_count").and_then(Value::as_u64).unwrap_or(0),
+                        })
+                    })
+                    .collect();
+                // A chat counts as active when its message count grows, not when someone opens it.
+                let now = now();
+                for row in &self.sessions {
+                    let before = self.seen_counts.insert(row.id.clone(), row.message_count);
+                    if before.is_some_and(|n| row.message_count > n) {
+                        self.activity.insert(row.id.clone(), now);
+                    }
+                }
+                self.sort_sessions();
+                if self.list_dirty {
+                    self.list_dirty = false;
+                    self.refresh_list();
+                }
+            }
+            Pending::Resume(id) => {
+                let rt = str_of(&r, "session_id");
+                let chat = self.chats.entry(id.clone()).or_default();
+                chat.loading = false;
+                chat.items = r.get("messages").and_then(Value::as_array).map(|m| transcript(m)).unwrap_or_default();
+                chat.running = r.get("running").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(m) = model_of(r.get("info")) {
+                    chat.model = Some(m);
+                }
+                if !rt.is_empty() {
+                    chat.runtime_id = Some(rt.clone());
+                    self.runtime.insert(rt, id.clone());
+                }
+                self.flush_queued(&id);
+            }
+            Pending::Create => {
+                let rt = str_of(&r, "session_id");
+                let stored = str_of(&r, "stored_session_id");
+                let stored = if stored.is_empty() { rt.clone() } else { stored };
+                let mut chat = self.chats.remove(DRAFT).unwrap_or_default();
+                chat.runtime_id = Some(rt.clone());
+                chat.model = model_of(r.get("info"));
+                let pick = self.draft_model.take().filter(|p| chat.model.as_ref() != Some(p));
+                self.runtime.insert(rt, stored.clone());
+                let first = chat.queued.first().cloned().unwrap_or_default();
+                self.chats.insert(stored.clone(), chat);
+                self.sessions.retain(|s| s.id != stored);
+                self.sessions.insert(0, SessionRow { id: stored.clone(), title: String::new(), preview: first, source: "gui".into(), started_at: now(), message_count: 0 });
+                self.activity.insert(stored.clone(), now());
+                if self.selected.is_none() {
+                    self.selected = Some(stored.clone());
+                }
+                match pick {
+                    // The first message waits for the model switch, so it runs on the pick.
+                    Some(pick) => self.set_model(&stored, pick, true),
+                    None => self.flush_queued(&stored),
+                }
+            }
+            Pending::TitleResume { id, title } => {
+                let rt = str_of(&r, "session_id");
+                if rt.is_empty() {
+                    return self.on_error(Pending::Title(id), "the backend didn't open the chat".into());
+                }
+                self.runtime.insert(rt.clone(), id.clone());
+                self.title_runtime.insert(id.clone(), rt.clone());
+                self.call("session.title", json!({"session_id": rt, "title": title}), Pending::Title(id));
+            }
+            Pending::Title(id) => {
+                let title = str_of(&r, "title");
+                if let Some(row) = self.sessions.iter_mut().find(|row| row.id == id).filter(|_| !title.is_empty()) {
+                    row.title = title;
+                }
+            }
+            Pending::Archive { .. } => self.refresh_list(),
+            Pending::Activity(offset) => {
+                let rows = r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+                for row in &rows {
+                    let (Some(id), Some(t)) = (row.get("id").and_then(Value::as_str), row.get("last_activity_at").and_then(Value::as_f64)) else { continue };
+                    let e = self.activity.entry(id.to_owned()).or_insert(t);
+                    *e = e.max(t);
+                }
+                self.sort_sessions();
+                if rows.len() == 100 && offset + 100 < 300 {
+                    self.load_activity(offset + 100);
+                }
+            }
+            Pending::ModelOptions => {
+                self.models.loading = false;
+                self.models.loaded = true;
+                self.models.error = None;
+                self.models.providers = r
+                    .get("providers")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter(|p| p.get("authenticated").and_then(Value::as_bool) != Some(false))
+                            .filter_map(|p| {
+                                let models: Vec<String> = p.get("models")?.as_array()?.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+                                (!models.is_empty()).then(|| Provider { slug: str_of(p, "slug"), name: str_of(p, "name"), models })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (prov, model) = (str_of(&r, "provider"), str_of(&r, "model"));
+                self.models.default = (!model.is_empty()).then_some((prov, model));
+            }
+            Pending::ModelSet { chat, before, flush } => {
+                if r.get("confirm_required").and_then(Value::as_bool) == Some(true) {
+                    // An expensive model the backend wants confirmed: not switched.
+                    let why = str_of(&r, "confirm_message");
+                    if let Some(c) = self.chats.get_mut(&chat) {
+                        c.model = before;
+                    }
+                    self.toast(if why.is_empty() { "That model needs confirming in Hermes Desktop".into() } else { why }, true);
+                } else {
+                    let warning = str_of(&r, "warning");
+                    if r.get("deferred").and_then(Value::as_bool) == Some(true) {
+                        self.toast("The model switches when this turn ends", false);
+                    } else if !warning.is_empty() {
+                        self.toast(warning, false);
+                    }
+                }
+                if flush {
+                    self.flush_queued(&chat);
+                }
+            }
+            Pending::Search(q) => {
+                self.searching = false;
+                self.search_query = q;
+                self.search_hits = r
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|h| {
+                                let id = h.get("id").or_else(|| h.get("session_id"))?.as_str()?.to_owned();
+                                Some(SearchHit {
+                                    id,
+                                    title: str_of(h, "title"),
+                                    snippet: clean_snippet(&str_of(h, "snippet")),
+                                    source: str_of(h, "source"),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+            Pending::CronList => {
+                self.cron.loading = false;
+                self.cron.loaded = true;
+                match r.get("error").and_then(Value::as_str) {
+                    Some(e) if r.get("success").and_then(Value::as_bool) == Some(false) || r.get("jobs").is_none() => {
+                        self.cron.error = Some(e.to_owned());
+                    }
+                    _ => {
+                        self.cron.error = None;
+                        self.cron.jobs = r.get("jobs").and_then(Value::as_array).map(|a| a.iter().map(cron_job).collect()).unwrap_or_default();
+                    }
+                }
+            }
+            Pending::CronAct(job) | Pending::CronRun(job) => {
+                self.cron.busy.retain(|j| *j != job);
+                if r.get("success").and_then(Value::as_bool) == Some(false) || r.get("error").is_some_and(|e| !e.is_null()) {
+                    let e = str_of(&r, "error");
+                    self.toast(if e.is_empty() { "The backend refused that".to_owned() } else { e }, true);
+                } else if let Some(m) = r.get("message").and_then(Value::as_str) {
+                    self.toast(m, false);
+                }
+                self.cron_refresh();
+            }
+            Pending::CronAdd => {
+                self.cron.adding = false;
+                if r.get("success").and_then(Value::as_bool) == Some(false) || r.get("error").is_some_and(|e| !e.is_null()) {
+                    let e = str_of(&r, "error");
+                    self.cron.add_error = Some(if e.is_empty() { "The backend refused the task".into() } else { e });
+                } else {
+                    self.cron.added += 1;
+                    self.cron_refresh();
+                }
+            }
+            Pending::Submit(_) | Pending::Ignore => {}
+        }
+    }
+
+    fn on_error(&mut self, why: Pending, msg: String) {
+        let push = |s: &mut Self, key: &str, msg: String| {
+            let chat = s.chats.entry(key.to_owned()).or_default();
+            chat.loading = false;
+            chat.running = false;
+            chat.activity = None;
+            chat.items.push(Item::Error(msg));
+        };
+        match why {
+            Pending::List => {
+                self.list_inflight = false;
+            }
+            Pending::Resume(id) => push(self, &id, format!("Couldn't open this chat: {msg}")),
+            Pending::Create => push(self, DRAFT, format!("Couldn't start a chat: {msg}")),
+            Pending::Submit(id) => push(self, &id, msg),
+            Pending::TitleResume { .. } | Pending::Title(_) => {
+                self.toast(format!("Couldn't rename: {msg}"), true);
+                self.refresh_list();
+            }
+            Pending::Archive { archived, .. } => {
+                self.toast(format!("Couldn't {} the chat: {msg}", if archived { "archive" } else { "restore" }), true);
+                self.refresh_list();
+            }
+            Pending::Activity(_) => {} // the list keeps the backend's order
+            Pending::ModelOptions => {
+                self.models.loading = false;
+                self.models.loaded = true;
+                self.models.error = Some(msg);
+            }
+            Pending::ModelSet { chat, before, flush } => {
+                if let Some(c) = self.chats.get_mut(&chat) {
+                    c.model = before;
+                }
+                self.toast(format!("Couldn't switch the model: {msg}"), true);
+                if flush {
+                    self.flush_queued(&chat);
+                }
+            }
+            Pending::Search(_) => {
+                self.searching = false;
+                self.search_hits.clear();
+                self.toast(format!("Search failed: {msg}"), true);
+            }
+            Pending::CronList => {
+                self.cron.loading = false;
+                self.cron.loaded = true;
+                self.cron.error = Some(msg);
+            }
+            Pending::CronAct(job) | Pending::CronRun(job) => {
+                self.cron.busy.retain(|j| *j != job);
+                self.toast(msg, true);
+                self.cron_refresh();
+            }
+            Pending::CronAdd => {
+                self.cron.adding = false;
+                self.cron.add_error = Some(msg);
+            }
+            Pending::Ignore => {}
+        }
+    }
+
+    fn flush_queued(&mut self, key: &str) {
+        let Some(chat) = self.chats.get_mut(key) else { return };
+        let Some(rt) = chat.runtime_id.clone() else { return };
+        let queued = std::mem::take(&mut chat.queued);
+        // Only sending something makes the chat recent: opening one (resume) flushes nothing.
+        let sent = !queued.is_empty();
+        for text in queued {
+            // `session.resume` replaced the transcript; keep the user's words on screen.
+            let chat = self.chats.get_mut(key).unwrap();
+            if !matches!(chat.items.last(), Some(Item::User(t)) if *t == text) {
+                chat.items.push(Item::User(text.clone()));
+            }
+            chat.running = true;
+            self.call("prompt.submit", json!({"session_id": rt, "text": text}), Pending::Submit(key.to_owned()));
+        }
+        if sent {
+            self.bump(key);
+        }
+    }
+
+    /// The stored id for an event's session id.
+    fn stored_for(&self, sid: &str) -> Option<String> {
+        if let Some(s) = self.runtime.get(sid) {
+            return Some(s.clone());
+        }
+        self.chats.contains_key(sid).then(|| sid.to_owned())
+    }
+
+    fn on_event(&mut self, p: &Value) {
+        let kind = p.get("type").and_then(Value::as_str).unwrap_or("");
+        let payload = p.get("payload").cloned().unwrap_or(Value::Null);
+        match kind {
+            "sessions.changed" => return self.refresh_list(),
+            "cron.changed" => {
+                if self.cron.loaded {
+                    self.cron_refresh();
+                }
+                return;
+            }
+            "gateway.ready" => return,
+            _ => {}
+        }
+        let sid = p.get("session_id").and_then(Value::as_str).unwrap_or("");
+        if kind == "session.title" {
+            let target = payload.get("session_id").and_then(Value::as_str).unwrap_or(sid);
+            let title = str_of(&payload, "title");
+            if let Some(stored) = self.stored_for(target).or_else(|| Some(target.to_owned())) {
+                if let Some(row) = self.sessions.iter_mut().find(|r| r.id == stored) {
+                    row.title = title;
+                }
+            }
+            return;
+        }
+        let Some(key) = self.stored_for(sid) else { return };
+        if kind == "session.info" {
+            if let Some(m) = model_of(Some(&payload)) {
+                self.chats.entry(key).or_default().model = Some(m);
+            }
+            return;
+        }
+        let selected = self.selected.as_deref() == Some(key.as_str());
+        let chat = self.chats.entry(key.clone()).or_default();
+        match kind {
+            "message.start" => {
+                chat.running = true;
+                chat.activity = Some("Thinking…".into());
+            }
+            "thinking.delta" | "reasoning.delta" => {
+                chat.activity = Some("Thinking…".into());
+            }
+            "status.update" => {
+                let text = str_of(&payload, "text");
+                if !text.is_empty() {
+                    chat.activity = Some(text);
+                }
+            }
+            "message.delta" => match payload.get("text").and_then(Value::as_str) {
+                None => chat.seal_assistant(),
+                Some(t) if !t.is_empty() => {
+                    chat.activity = None;
+                    match chat.items.last_mut() {
+                        Some(Item::Assistant { text, streaming: true }) => text.push_str(t),
+                        _ => chat.items.push(Item::Assistant { text: t.to_owned(), streaming: true }),
+                    }
+                }
+                Some(_) => {}
+            },
+            "message.interim" => {
+                let already = payload.get("already_streamed").and_then(Value::as_bool).unwrap_or(false);
+                let text = str_of(&payload, "text");
+                if already || text.is_empty() {
+                    chat.seal_assistant();
+                } else {
+                    chat.seal_assistant();
+                    chat.items.push(Item::Assistant { text, streaming: false });
+                }
+            }
+            "tool.start" => {
+                chat.seal_assistant();
+                chat.activity = None;
+                chat.items.push(Item::Tool {
+                    id: str_of(&payload, "tool_id"),
+                    name: str_of(&payload, "name"),
+                    context: first_line(&str_of(&payload, "context")),
+                    summary: String::new(),
+                    done: false,
+                });
+            }
+            "tool.complete" => {
+                let id = str_of(&payload, "tool_id");
+                let summary = first_line(&str_of(&payload, "summary"));
+                let found = chat.items.iter_mut().rev().find_map(|i| match i {
+                    Item::Tool { id: tid, done, summary: s, .. } if *tid == id => Some((done, s)),
+                    _ => None,
+                });
+                match found {
+                    Some((done, s)) => {
+                        *done = true;
+                        *s = summary;
+                    }
+                    None => chat.items.push(Item::Tool {
+                        id,
+                        name: str_of(&payload, "name"),
+                        context: String::new(),
+                        summary,
+                        done: true,
+                    }),
+                }
+            }
+            "message.complete" => {
+                chat.seal_assistant();
+                let text = str_of(&payload, "text");
+                if !chat.streamed_this_turn() && !text.trim().is_empty() {
+                    chat.items.push(Item::Assistant { text, streaming: false });
+                }
+                match payload.get("status").and_then(Value::as_str) {
+                    Some("error") => {
+                        let err = ["error", "failure_reason", "warning"]
+                            .iter()
+                            .map(|k| str_of(&payload, k))
+                            .find(|s| !s.is_empty())
+                            .unwrap_or_else(|| "The turn failed.".into());
+                        chat.items.push(Item::Error(err));
+                    }
+                    Some("interrupted") => chat.items.push(Item::Notice("Stopped".into())),
+                    _ => {}
+                }
+                for item in chat.items.iter_mut() {
+                    if let Item::Tool { done, .. } = item {
+                        *done = true;
+                    }
+                }
+                chat.running = false;
+                chat.activity = None;
+                if !selected {
+                    chat.unread = true;
+                }
+                let reply = chat.items.iter().rev().find_map(|i| match i {
+                    Item::Assistant { text, .. } => Some(first_line(text)),
+                    Item::Error(e) => Some(first_line(e)),
+                    _ => None,
+                });
+                self.notices.push((key.clone(), String::new(), reply.unwrap_or_else(|| "Finished".into())));
+            }
+            "error" => {
+                chat.items.push(Item::Error(str_of(&payload, "message")));
+                chat.running = false;
+                chat.activity = None;
+            }
+            "approval.cancelled" => {
+                let ids: Vec<String> = payload
+                    .get("request_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                    .unwrap_or_default();
+                for item in chat.items.iter_mut() {
+                    if let Item::Approval(a) = item {
+                        if a.outcome.is_none() && (ids.is_empty() || ids.iter().any(|i| a.request.as_str() == Some(i))) {
+                            a.outcome = Some("cancelled".into());
+                        }
+                    }
+                }
+            }
+            "request.cancel" => {
+                let id = str_of(&payload, "id");
+                for item in chat.items.iter_mut() {
+                    match item {
+                        Item::Approval(a) if a.outcome.is_none() && a.request.as_str() == Some(&id) => a.outcome = Some("withdrawn".into()),
+                        Item::Clarify(c) if c.outcome.is_none() && c.request.as_str() == Some(&id) => c.outcome = Some("withdrawn".into()),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if matches!(kind, "message.start" | "message.complete") {
+            self.bump(&key);
+        }
+    }
+
+    /// The backend asks the user something: a dangerous-command approval or clarifying questions.
+    /// Anything else (in-app browser bridges, onboarding cards) this client can't show.
+    fn on_server_request(&mut self, method: &str, id: Value, params: Value) {
+        let sid = str_of(&params, "session_id");
+        let key = self.stored_for(&sid);
+        match (method, key) {
+            ("approval", Some(key)) => {
+                let mut choices: Vec<String> = params
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect())
+                    .unwrap_or_default();
+                if choices.is_empty() {
+                    choices = vec!["once".into(), "session".into(), "deny".into()];
+                }
+                let chat = self.chats.entry(key.clone()).or_default();
+                chat.activity = Some("Waiting for your approval".into());
+                let what = [str_of(&params, "description"), str_of(&params, "command")].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
+                self.notices.push((key.clone(), "Approval needed".into(), first_line(&what)));
+                chat.items.push(Item::Approval(Approval {
+                    request: id,
+                    command: str_of(&params, "command"),
+                    description: str_of(&params, "description"),
+                    choices,
+                    outcome: None,
+                }));
+            }
+            ("clarify", Some(key)) => {
+                let questions = params
+                    .get("questions")
+                    .and_then(Value::as_array)
+                    .map(|qs| {
+                        qs.iter()
+                            .map(|q| Question {
+                                qid: str_of(q, "qid"),
+                                text: str_of(q, "question"),
+                                choices: q
+                                    .get("choices")
+                                    .and_then(Value::as_array)
+                                    .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect())
+                                    .unwrap_or_default(),
+                                answer: TextEdit::new(""),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let chat = self.chats.entry(key.clone()).or_default();
+                chat.activity = Some("Waiting for your answer".into());
+                let q = params.get("questions").and_then(|q| q.get(0)).map(|q| str_of(q, "question")).unwrap_or_default();
+                self.notices.push((key.clone(), "Hermes has a question".into(), first_line(&q)));
+                chat.items.push(Item::Clarify(Clarify { request: id, questions, outcome: None }));
+            }
+            _ => {
+                self.net.send(&json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32601, "message": "not shown: this client doesn't support it"}}));
+            }
+        }
+    }
+}
+
+fn str_of(v: &Value, key: &str) -> String {
+    match v.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// FTS snippets mark matches (`>>>word<<<`, `<b>word</b>`, `[word]`); plain text reads better here.
+fn clean_snippet(s: &str) -> String {
+    let s = s.replace(">>>", "").replace("<<<", "").replace("<b>", "").replace("</b>", "").replace("<mark>", "").replace("</mark>", "");
+    first_line(&s.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn cron_job(j: &Value) -> CronJob {
+    let s = |k: &str| match j.get(k) {
+        Some(Value::String(v)) => v.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(v) => v.to_string(),
+    };
+    CronJob {
+        id: s("job_id"),
+        name: s("name"),
+        schedule: s("schedule"),
+        prompt: s("prompt_preview"),
+        deliver: s("deliver"),
+        enabled: j.get("enabled").and_then(Value::as_bool).unwrap_or(true) && s("state") != "paused",
+        next_run: s("next_run_at"),
+        last_run: s("last_run_at"),
+        last_status: s("last_status"),
+        last_error: [s("last_error"), s("last_fire_error"), s("last_delivery_error")].into_iter().find(|e| !e.is_empty()).unwrap_or_default(),
+    }
+}
+
+fn first_line(s: &str) -> String {
+    let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    if line.chars().count() > 160 { format!("{}…", line.chars().take(160).collect::<String>()) } else { line.to_owned() }
+}
+
+/// A stored transcript as chat items.
+fn transcript(messages: &[Value]) -> Vec<Item> {
+    let mut items = Vec::with_capacity(messages.len());
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        let text = match (m.get("text"), m.get("content")) {
+            (Some(Value::String(t)), _) => t.clone(),
+            (_, Some(Value::String(c))) => c.clone(),
+            (_, Some(Value::Array(parts))) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        match role {
+            "user" if !text.trim().is_empty() => items.push(Item::User(text)),
+            "assistant" if !text.trim().is_empty() => items.push(Item::Assistant { text, streaming: false }),
+            "tool" => items.push(Item::Tool {
+                id: str_of(m, "tool_call_id"),
+                name: str_of(m, "name"),
+                context: first_line(&str_of(m, "context")),
+                summary: String::new(),
+                done: true,
+            }),
+            _ => {}
+        }
+    }
+    items
+}
+
+fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// `(provider, model)` from a session's `info`.
+fn model_of(info: Option<&Value>) -> Option<(String, String)> {
+    let info = info?;
+    let model = str_of(info, "model");
+    (!model.is_empty()).then(|| (str_of(info, "provider"), model))
+}
