@@ -110,6 +110,10 @@ pub(crate) struct State {
     popups: u64,
     /// A popup just appeared: its number, for `run` to start its timer.
     popup_timer: Option<u64>,
+    /// The highlighted slash completion.
+    slash_sel: usize,
+    /// Composer text whose completions Escape closed.
+    slash_closed: Option<String>,
 }
 
 /// A short-lived note floating over the chat, where it shows on a phone too (the sidebar's
@@ -211,6 +215,63 @@ impl State {
         self.composer = TextEdit::new("");
         self.composer.focused = true;
         self.h.send(text);
+        self.composer_changed();
+    }
+
+    fn set_composer(&mut self, t: String) {
+        let end = t.len();
+        self.composer = TextEdit::new(t);
+        self.composer.focused = true;
+        self.composer.set_caret(end);
+        self.composer_changed();
+    }
+
+    fn composer_changed(&mut self) {
+        self.slash_sel = 0;
+        if self.slash_closed.as_ref().is_some_and(|t| *t != self.composer.text) {
+            self.slash_closed = None;
+        }
+        self.h.complete_slash(&self.composer.text);
+    }
+
+    /// The slash completions to show for the composer's text, if any. While the backend's answer
+    /// for the latest keystroke is on its way, the last list stays up (narrowed locally when the
+    /// text only grew), so typing doesn't blank and redraw it.
+    fn slash_items(&self) -> Vec<&hermes::SlashItem> {
+        let t = &self.composer.text;
+        let sl = &self.h.slash;
+        if sl.query.is_empty() || !t.starts_with('/') || t.starts_with("//") || t.contains('\n') || self.slash_closed.as_ref() == Some(t) {
+            return Vec::new();
+        }
+        if sl.query == *t || !t.starts_with(sl.query.as_str()) {
+            return sl.items.iter().collect();
+        }
+        let token: String = t.chars().skip(sl.replace_from).collect::<String>().to_lowercase();
+        let narrowed: Vec<_> = sl.items.iter().filter(|i| i.text.to_lowercase().contains(&token)).collect();
+        if narrowed.is_empty() { sl.items.iter().collect() } else { narrowed }
+    }
+
+    /// The composer's text with completion `i` put in, or `None` when it changes nothing.
+    fn slash_applied(&self, i: usize) -> Option<String> {
+        let item = *self.slash_items().get(i)?;
+        let t = &self.composer.text;
+        let at = t.char_indices().nth(self.h.slash.replace_from).map_or(t.len(), |(b, _)| b);
+        let mut next = format!("{}{}", &t[..at], item.text);
+        // A whole command name: a space, ready for its arguments.
+        if !next.contains(' ') {
+            next.push(' ');
+        }
+        (next.trim_end() != t.trim_end()).then_some(next)
+    }
+
+    fn apply_slash(&mut self, i: usize) -> bool {
+        match self.slash_applied(i) {
+            Some(next) => {
+                self.set_composer(next);
+                true
+            }
+            None => false,
+        }
     }
 
     fn open(&mut self, id: Option<String>) {
@@ -231,6 +292,10 @@ impl State {
             self.popups += 1;
             self.popup = Some(Popup { id: self.popups, title, detail, error });
             self.popup_timer = Some(self.popups);
+        }
+        if let Some(t) = self.h.prefill.take() {
+            // A command handed text back for the composer (to edit, then send).
+            self.set_composer(t);
         }
         if let Some(id) = self.h.open_request.take() {
             // A fork exists: show it.
@@ -735,6 +800,34 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool, select:
             }
             line
         }
+        // A slash command: on the user's side, as a tool line rather than a bubble, with what
+        // it printed under it.
+        Item::Command { text: cmd, output, error, done } => {
+            let mark = if *done { el().size(6.0, 6.0).radius(3.0).fill(if *error { c.danger.fg } else { c.text_faint }) } else { rune_kit::Spinner::new().build(k) };
+            let mut block = col().w_full().items_end().gap(6.0).child(
+                row()
+                    .max_w(560.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(row().size(14.0, 14.0).center().child(mark))
+                    .child(text(cmd.clone()).font(k.ty.mono).color(c.text_muted).truncate().selectable(select)),
+            );
+            if !output.trim().is_empty() {
+                let (fill, border, fg) = if *error { (c.danger.bg, c.danger.border, c.danger.fg) } else { (c.layer_01, c.border_base, c.text_muted) };
+                block = block.child(
+                    col()
+                        .max_w(560.0)
+                        .shrink()
+                        .px(12.0)
+                        .py(8.0)
+                        .radius(10.0)
+                        .fill(fill)
+                        .border(1.0, border)
+                        .child(text(output.trim_end().to_owned()).font(k.ty.mono).color(fg).wrap().wrap_anywhere().selectable(select)),
+                );
+            }
+            block
+        }
         Item::Notice(t) => row().w_full().center().child(text(t.clone()).font(k.ty.small).color(c.text_faint).wrap().wrap_anywhere()),
         Item::Error(t) => col()
             .w_full()
@@ -1133,7 +1226,26 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         .wrap_anywhere()
         .width(None)
         .on_edit(|s: &mut State| &mut s.composer)
-        .on_submit(|s: &mut State, _| s.send())
+        .on_change(|s: &mut State, _| s.composer_changed())
+        // While slash completions show: arrows pick, Tab or Enter put one in (Enter sends once
+        // the text is a whole command), Escape closes them.
+        .on_key_preview(|s: &mut State, ev: &KeyEvent, _| {
+            let n = s.slash_items().len();
+            if n == 0 || ev.mods != rune::Mods::default() {
+                return false;
+            }
+            match ev.key {
+                rune::Key::Up => s.slash_sel = (s.slash_sel + n - 1) % n,
+                rune::Key::Down => s.slash_sel = (s.slash_sel + 1) % n,
+                rune::Key::Tab => {
+                    s.apply_slash(s.slash_sel.min(n - 1));
+                }
+                rune::Key::Enter => return s.apply_slash(s.slash_sel.min(n - 1)),
+                rune::Key::Escape => s.slash_closed = Some(s.composer.text.clone()),
+                _ => return false,
+            }
+            true
+        })
         .build(k)
         .key("composer");
     let bar = row().w_full().center_y().gap(8.0).child(model_picker(s, k, layer)).child(el().grow(1.0)).child(action);
@@ -1155,7 +1267,55 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         .h_full()
         .min_h(0.0)
         .child(transcript)
-        .child(row().w_full().justify_center().px(side).pb(16.0).pt(4.0).child(col().w_full().max_w(780.0).child(composer)))
+        .child(row().w_full().justify_center().px(side).pb(16.0).pt(4.0).child(col().w_full().max_w(780.0).children(slash_list(s, k)).child(composer)))
+}
+
+/// The slash completions over the composer: each command and what it does.
+fn slash_list(s: &State, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let items = s.slash_items();
+    if items.is_empty() {
+        return None;
+    }
+    let sel = s.slash_sel.min(items.len() - 1);
+    let rows = items.iter().enumerate().fold(col().w_full().gap(1.0), |list, (i, item)| {
+        let name = if item.display.is_empty() { &item.text } else { &item.display };
+        let mut line = row()
+            .key(format!("slash/{i}"))
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .px(10.0)
+            .py(6.0)
+            .radius(8.0)
+            .hover_fill(c.hover)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State| {
+                s.slash_sel = i;
+                s.apply_slash(i);
+            })
+            .child(text(name.clone()).font(k.ty.mono).color(c.text_base).truncate());
+        if item.kind == "skill" {
+            line = line.child(text("skill").font(k.ty.small).color(c.text_faint));
+        }
+        if !item.meta.is_empty() {
+            line = line.child(text(item.meta.clone()).font(k.ty.small).color(c.text_faint).truncate().shrink_by(1000.0));
+        }
+        list.child(if i == sel { line.fill(c.layer_02) } else { line })
+    });
+    // Hung from a zero-height anchor over the composer, out of flow: it floats over the
+    // transcript, so its size changing as you type moves nothing else.
+    let list = col()
+        .key("slash-list")
+        .pin(Some(0.0), None, Some(0.0), Some(6.0))
+        .max_h(280.0)
+        .padding(4.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .scroll(ScrollSpec::default())
+        .child(rows);
+    Some(el().key("slash-anchor").w_full().h(0.0).child(list))
 }
 
 /// The composer's model button and its menu: every model of every provider the backend has
@@ -1288,7 +1448,8 @@ fn cron_page(s: &State, k: &Kit) -> El {
         body = body.child(col().w_full().items_center().pt(80.0).child(text("No scheduled tasks").font(k.ty.body).color(c.text_muted)).key("cron-empty"));
     }
     // Each task's runs (Hermes titles them "<task name> · <when>"), newest first.
-    let runs: Vec<&hermes::SessionRow> = s.h.sessions.iter().filter(|r| is_cron(r)).collect();
+    // Runs that never got a message (a task whose script found nothing to do) are left out.
+    let runs: Vec<&hermes::SessionRow> = s.h.sessions.iter().filter(|r| is_cron(r) && !is_empty_chat(s, r)).collect();
     let mut claimed = HashSet::new();
     for job in &cron.jobs {
         let mine: Vec<&hermes::SessionRow> = runs.iter().copied().filter(|r| run_of(r, job)).collect();
@@ -1316,10 +1477,19 @@ fn run_list(s: &State, key: &str, runs: &[&hermes::SessionRow], strip_name: bool
     let limit = s.runs_shown.get(key).copied().unwrap_or(FIRST);
     let mut list = row().w_full().gap(4.0).flex_wrap();
     for r in runs.iter().take(limit) {
-        let t = r.display_title();
-        let label = if strip_name { t.split_once(" · ").map(|(_, when)| when).unwrap_or(t) } else { t };
+        // A run without a title is named by when it ran: its first message is the task's whole
+        // prompt (behind Hermes' cron preamble), far too long for a button.
+        let t = r.title.trim();
+        let label = if t.is_empty() {
+            Some(when(r.started_at)).filter(|w| !w.is_empty()).unwrap_or_else(|| "Run".into())
+        } else if strip_name {
+            t.split_once(" · ").map(|(_, when)| when).unwrap_or(t).to_owned()
+        } else {
+            t.to_owned()
+        };
+        let label = if label.chars().count() > 40 { format!("{}…", label.chars().take(39).collect::<String>().trim_end()) } else { label };
         let id = r.id.clone();
-        let mut b = Button::new(label.to_owned()).variant(ButtonVariant::Neutral).control_size(ControlSize::Small).help("Open this run");
+        let mut b = Button::new(label).variant(ButtonVariant::Neutral).control_size(ControlSize::Small).help("Open this run");
         if s.h.chats.get(&r.id).is_some_and(|c| c.unread) {
             b = b.trailing(el().size(6.0, 6.0).radius(3.0).fill(k.c.info.icon));
         }
@@ -2198,6 +2368,8 @@ fn new_state(net: Net, cfg: Config) -> State {
         editing: None,
         edit: TextEdit::new(""),
         popup: None,
+        slash_sel: 0,
+        slash_closed: None,
         popups: 0,
         popup_timer: None,
     };

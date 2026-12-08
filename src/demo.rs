@@ -10,7 +10,7 @@ use crate::State;
 use crate::net::Inbound;
 
 pub const SCENES: &[(&str, fn(&mut State))] =
-    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table)];
+    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash)];
 
 fn feed(s: &mut State, v: Value) { s.h.on_inbound(Inbound::Frame(v)); }
 
@@ -242,6 +242,13 @@ fn cron(s: &mut State) {
          "deliver": "local", "enabled": true, "next_run_at": "2026-12-06T12:00:00+00:00", "last_status": "error", "last_error": "restic: repository locked"},
         {"job_id": "c3", "name": "Weekly digest", "schedule": "0 18 * * 5", "prompt_preview": "Digest of this week's GitHub notifications.", "deliver": "telegram", "enabled": false, "state": "paused"},
     ]}}));
+    // Runs of a deleted task: one that never got a message (hidden), and one with no title whose
+    // preview is Hermes' cron preamble (named by its time instead).
+    let row = |id: &str, preview: &str, count| crate::hermes::SessionRow {
+        id: id.into(), title: String::new(), preview: preview.into(), source: "cron".into(), started_at: 1_765_000_000.0, message_count: count,
+    };
+    s.h.sessions.push(row("c6", "", 0));
+    s.h.sessions.push(row("c7", "[IMPORTANT: You are running as a scheduled cron job. There is no user present", 4));
     s.cron_form.open = true;
     s.cron_form.name = rune::TextEdit::new("Plant watering reminder");
     s.cron_form.schedule = rune::TextEdit::new("0 19 * * 2,5");
@@ -282,6 +289,28 @@ fn idle(s: &mut State) {
 "}));
     s.h.chats.get_mut("s1").unwrap().running = false;
     s.composer = rune::TextEdit::new("looks good, ship it");
+}
+
+/// Slash commands: two that ran (one printed, one failed) and the completions for `/mo`.
+fn slash(s: &mut State) {
+    exchanges(s);
+    s.h.send("/usage".into());
+    let id = s.h.last_id(); // slash.exec
+    feed(s, json!({"jsonrpc": "2.0", "id": id, "result": {"output": "Session tokens: 18,402 in · 2,117 out
+Cost so far: $0.071
+Context: 9% of 200k"}}));
+    s.h.send("/frobnicate".into());
+    let id = s.h.last_id();
+    feed(s, json!({"jsonrpc": "2.0", "id": id, "error": {"code": 4018, "message": "unknown command: /frobnicate"}}));
+    s.composer = rune::TextEdit::new("/mo");
+    s.composer.focused = true;
+    s.composer_changed();
+    let id = s.h.last_id(); // complete.slash
+    feed(s, json!({"jsonrpc": "2.0", "id": id, "result": {"replace_from": 1, "items": [
+        {"text": "model", "display": "/model", "meta": "Switch model for this session", "kind": "command"},
+        {"text": "moa", "display": "/moa", "meta": "Mixture-of-agents answer", "kind": "command"},
+        {"text": "morning-brief", "display": "/morning-brief", "meta": "Summarise calendar, mail and news", "kind": "skill"},
+    ]}}));
 }
 
 #[cfg(test)]
@@ -358,5 +387,24 @@ mod tests {
         tap(&mut rt, edit);
         assert!(rt.state.msg_menu.is_none(), "picking an item closes the menu");
         assert_eq!(rt.state.editing, Some(("s1".to_owned(), 0)), "Edit opens the message for editing");
+    }
+
+    /// Typing `/mo` lists the completions over the composer; a tap on one puts it in.
+    #[test]
+    fn slash_completion_tap_fills_the_composer() {
+        let mut rt = phone();
+        slash(&mut rt.state);
+        rt.invalidate();
+        settle(&mut rt);
+        let (_, list_y) = at(&rt, "slash/0");
+        let (_, composer_y) = at(&rt, "composer");
+        assert!(list_y < composer_y, "the list sits above the composer");
+        let p = at(&rt, "slash/0");
+        tap(&mut rt, p);
+        assert_eq!(rt.state.composer.text, "/model ");
+        // The commands that ran show as lines, the failure with its error.
+        let items = &rt.state.h.chats["s1"].items;
+        assert!(items.iter().any(|i| matches!(i, crate::hermes::Item::Command { text, done: true, error: false, .. } if text == "/usage")));
+        assert!(items.iter().any(|i| matches!(i, crate::hermes::Item::Command { text, error: true, .. } if text == "/frobnicate")));
     }
 }

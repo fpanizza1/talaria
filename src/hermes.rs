@@ -93,6 +93,9 @@ pub enum Item {
     User { text: String, row_id: Option<i64> },
     Assistant { text: String, streaming: bool },
     Tool { id: String, name: String, context: String, summary: String, done: bool },
+    /// A slash command the user ran (`slash.exec`), and what it printed. Not part of the stored
+    /// transcript: it shows until the chat is resumed.
+    Command { text: String, output: String, error: bool, done: bool },
     Notice(String),
     Error(String),
     Approval(Approval),
@@ -191,6 +194,35 @@ impl Chat {
     }
 }
 
+/// One of the backend's slash completions (`complete.slash`).
+#[derive(Clone, Debug)]
+pub struct SlashItem {
+    /// What replaces the composer's text from `replace_from` on.
+    pub text: String,
+    pub display: String,
+    pub meta: String,
+    /// `command` or `skill`.
+    pub kind: String,
+}
+
+/// The completions for the composer's text, while it starts with `/`.
+#[derive(Default)]
+pub struct Slash {
+    /// The text these items complete.
+    pub query: String,
+    pub items: Vec<SlashItem>,
+    /// Where (in chars) the completion replaces the text.
+    pub replace_from: usize,
+    /// The text last asked about: older answers are dropped.
+    want: String,
+}
+
+/// Whether composer text is a slash command rather than a message (`//` escapes one).
+pub fn is_command(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with('/') && !t.starts_with("//") && t.len() > 1 && !t[1..].starts_with(char::is_whitespace)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Conn {
     /// No backend configured.
@@ -232,6 +264,10 @@ enum Pending {
     SkillToggle { name: String, was: bool },
     /// `POST /api/plugins/talaria/register`.
     PushRegister,
+    /// `complete.slash` for this composer text.
+    SlashComplete(String),
+    /// `slash.exec` (or `command.dispatch`, `dispatch`) of a command in a chat.
+    Slash { chat: String, command: String, dispatch: bool },
     Ignore,
 }
 
@@ -344,6 +380,10 @@ pub struct Hermes {
     push: Option<PushRegistration>,
     /// Whether that registration reached the backend's talaria plugin.
     pub push_state: PushState,
+    /// The slash completions for the composer.
+    pub slash: Slash,
+    /// Text a command asked to put in the composer (`prefill`), for the UI to take.
+    pub prefill: Option<String>,
 }
 
 /// Push notifications on the connected backend, as this install's last registration found them.
@@ -410,6 +450,8 @@ impl Hermes {
             flash: None,
             push: None,
             push_state: PushState::Unknown,
+            slash: Slash::default(),
+            prefill: None,
         }
     }
 
@@ -482,10 +524,19 @@ impl Hermes {
             return;
         }
         let key = self.selected.clone().unwrap_or_default();
+        let command = is_command(&text);
         let chat = self.chats.entry(key.clone()).or_default();
-        chat.items.push(Item::User { text: text.clone(), row_id: None });
-        chat.running = true;
-        chat.activity = Some("Sending…".into());
+        if command {
+            chat.items.push(Item::Command { text: text.clone(), output: String::new(), error: false, done: false });
+            if let Some(rt) = chat.runtime_id.clone() {
+                self.run_command(&key, &rt, text);
+                return;
+            }
+        } else {
+            chat.items.push(Item::User { text: text.clone(), row_id: None });
+            chat.running = true;
+            chat.activity = Some("Sending…".into());
+        }
         if let Some(rt) = chat.runtime_id.clone() {
             self.call("prompt.submit", json!({"session_id": rt, "text": text}), Pending::Submit(key.clone()));
             self.bump(&key);
@@ -500,6 +551,96 @@ impl Hermes {
         } else if !chat.loading {
             self.resume(&key);
         }
+    }
+
+    /// Runs a slash command in a live chat: `slash.exec`, which says when a command must go
+    /// through `command.dispatch` instead (skills).
+    fn run_command(&mut self, chat: &str, rt: &str, command: String) {
+        self.call("slash.exec", json!({"session_id": rt, "command": command}), Pending::Slash { chat: chat.to_owned(), command, dispatch: false });
+    }
+
+    fn dispatch_command(&mut self, chat: &str, command: String) {
+        let Some(rt) = self.chats.get(chat).and_then(|c| c.runtime_id.clone()) else {
+            return self.command_done(chat, &command, "The chat isn't open".into(), true);
+        };
+        let body = command.trim_start().trim_start_matches('/');
+        let (name, arg) = body.split_once(char::is_whitespace).map(|(n, a)| (n, a.trim())).unwrap_or((body, ""));
+        self.call(
+            "command.dispatch",
+            json!({"session_id": rt, "name": name, "arg": arg}),
+            Pending::Slash { chat: chat.to_owned(), command, dispatch: true },
+        );
+    }
+
+    /// Settles the chat's pending line for `command` (the latest one still running).
+    fn command_done(&mut self, chat: &str, command: &str, out: String, failed: bool) {
+        let Some(c) = self.chats.get_mut(chat) else { return };
+        let found = c.items.iter_mut().rev().find_map(|i| match i {
+            Item::Command { text, output, error, done } if !*done && text == command => Some((output, error, done)),
+            _ => None,
+        });
+        match found {
+            Some((output, error, done)) => {
+                *output = out;
+                *error = failed;
+                *done = true;
+            }
+            // The transcript was replaced (a resume) while it ran: show it again.
+            None => c.items.push(Item::Command { text: command.to_owned(), output: out, error: failed, done: true }),
+        }
+    }
+
+    /// A command's result: printed output, a message to send as the next turn, text for the
+    /// composer, or an alias to run instead.
+    fn on_command(&mut self, chat: String, command: String, r: Value) {
+        let mut out = str_of(&r, "output");
+        let warning = str_of(&r, "warning");
+        if !warning.is_empty() {
+            out = if out.is_empty() { warning } else { format!("{out}\n\n{warning}") };
+        }
+        match str_of(&r, "type").as_str() {
+            "alias" => {
+                let target = str_of(&r, "target");
+                let arg = command.trim_start().split_once(char::is_whitespace).map(|(_, a)| a.trim()).unwrap_or("");
+                let next = format!("/{} {arg}", target.trim_start_matches('/')).trim_end().to_owned();
+                self.command_done(&chat, &command, format!("→ {next}"), false);
+                self.chats.entry(chat.clone()).or_default().items.push(Item::Command { text: next.clone(), output: String::new(), error: false, done: false });
+                self.dispatch_command(&chat, next);
+            }
+            "send" | "skill" => {
+                let message = str_of(&r, "message");
+                self.command_done(&chat, &command, str_of(&r, "notice"), false);
+                let Some(c) = self.chats.get_mut(&chat) else { return };
+                let Some(rt) = c.runtime_id.clone().filter(|_| !message.trim().is_empty()) else { return };
+                c.running = true;
+                c.activity = Some("Sending…".into());
+                self.call("prompt.submit", json!({"session_id": rt, "text": message}), Pending::Submit(chat.clone()));
+                self.bump(&chat);
+            }
+            "prefill" => {
+                self.command_done(&chat, &command, str_of(&r, "notice"), false);
+                self.prefill = Some(str_of(&r, "message"));
+            }
+            _ => self.command_done(&chat, &command, if out == "(no output)" { String::new() } else { out }, false),
+        }
+    }
+
+    /// Asks the backend what completes `text`, when it is a slash command being typed.
+    pub fn complete_slash(&mut self, text: &str) {
+        if text == self.slash.want {
+            return;
+        }
+        self.slash.want = text.to_owned();
+        if self.conn != Conn::Connected || !text.starts_with('/') || text.starts_with("//") || text.contains('\n') {
+            self.slash.items.clear();
+            self.slash.query.clear();
+            return;
+        }
+        let mut params = json!({"text": text});
+        if let Some(rt) = self.current().and_then(|c| c.runtime_id.clone()) {
+            params["session_id"] = json!(rt);
+        }
+        self.call("complete.slash", params, Pending::SlashComplete(text.to_owned()));
     }
 
     pub fn stop(&mut self) {
@@ -931,6 +1072,13 @@ impl Hermes {
                     chat.running = false;
                     chat.activity = None;
                     chat.seal_assistant();
+                    for item in chat.items.iter_mut() {
+                        if let Item::Command { output, error, done: done @ false, .. } = item {
+                            *output = "The connection dropped before it finished".into();
+                            *error = true;
+                            *done = true;
+                        }
+                    }
                 }
             }
             Inbound::Frame(v) => self.on_frame(v),
@@ -1243,6 +1391,24 @@ impl Hermes {
                 self.flash = Some(("Chat forked".into(), title, false));
             }
             Pending::PushRegister => self.push_state = PushState::On,
+            Pending::SlashComplete(text) => {
+                if text != self.slash.want {
+                    return; // the composer moved on
+                }
+                self.slash.items = r
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|i| SlashItem { text: str_of(i, "text"), display: str_of(i, "display"), meta: str_of(i, "meta"), kind: str_of(i, "kind") })
+                            .filter(|i| !i.text.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.slash.replace_from = r.get("replace_from").and_then(Value::as_u64).unwrap_or(1) as usize;
+                self.slash.query = text;
+            }
+            Pending::Slash { chat, command, .. } => self.on_command(chat, command, r),
             Pending::Submit(_) | Pending::Edit { .. } | Pending::Ignore => {}
         }
     }
@@ -1330,6 +1496,15 @@ impl Hermes {
                 self.skill_restore(&name, was);
                 self.toast(format!("Couldn't change {name}: {msg}"), true);
             }
+            Pending::SlashComplete(text) => {
+                if text == self.slash.want {
+                    self.slash.items.clear();
+                    self.slash.query.clear();
+                }
+            }
+            // `slash.exec` refuses skills (and some commands) with a pointer to `command.dispatch`.
+            Pending::Slash { chat, command, dispatch: false } if msg.contains("command.dispatch") => self.dispatch_command(&chat, command),
+            Pending::Slash { chat, command, .. } => self.command_done(&chat, &command, msg, true),
             Pending::PushRegister => {
                 self.push_state = if msg.starts_with("HTTP 404") { PushState::NoPlugin } else { PushState::Failed(msg) };
             }
@@ -1342,8 +1517,16 @@ impl Hermes {
         let Some(rt) = chat.runtime_id.clone() else { return };
         let queued = std::mem::take(&mut chat.queued);
         // Only sending something makes the chat recent: opening one (resume) flushes nothing.
-        let sent = !queued.is_empty();
+        let sent = queued.iter().any(|t| !is_command(t));
         for text in queued {
+            if is_command(&text) {
+                let chat = self.chats.get_mut(key).unwrap();
+                if !chat.items.iter().any(|i| matches!(i, Item::Command { text: t, done: false, .. } if *t == text)) {
+                    chat.items.push(Item::Command { text: text.clone(), output: String::new(), error: false, done: false });
+                }
+                self.run_command(key, &rt, text);
+                continue;
+            }
             // `session.resume` replaced the transcript; keep the user's words on screen.
             let chat = self.chats.get_mut(key).unwrap();
             if !matches!(chat.items.last(), Some(Item::User { text: t, .. }) if *t == text) {

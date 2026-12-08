@@ -144,7 +144,7 @@ on Rune's first frame, Rune's own `android-hello` included; use a real device.
 ## Checking it
 
 ```sh
-cargo run -- --snap target/demo.png --scene demo      # also: grouped, settings, search, rename, cron, models, idle, list, draft, edit, rewind, menu, fork, ask, table
+cargo run -- --snap target/demo.png --scene demo      # also: grouped, settings, search, rename, cron, models, idle, list, draft, edit, rewind, menu, fork, ask, table, slash
 cargo run --example probe -- http://127.0.0.1:9119 <token | pw:user:pass> [--search WORD] [--write]
 ```
 
