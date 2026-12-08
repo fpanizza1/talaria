@@ -21,7 +21,7 @@ use net::{Access, Auth, Inbound, Net, Target};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let base = args.first().cloned().unwrap_or_else(|| "http://127.0.0.1:9119".into());
+    let base = args.first().cloned().unwrap_or_else(|| "http://127.0.0.1:9120".into());
     let cred = args.get(1).cloned().unwrap_or_default();
     let write = args.iter().any(|a| a == "--write");
     let access = args

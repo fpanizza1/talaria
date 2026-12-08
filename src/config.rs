@@ -25,9 +25,20 @@ pub struct Config {
     pub access_id: String,
     pub access_secret: String,
     pub group_by_channel: bool,
+    /// `"light"`, `"dark"`, or empty to follow the system.
+    pub theme: String,
 }
 
 impl Config {
+    /// The chosen colour scheme: the window chrome's, and (resolved against the system's) the kit's.
+    pub fn color_scheme(&self) -> rune::ColorScheme {
+        match self.theme.as_str() {
+            "light" => rune::ColorScheme::Light,
+            "dark" => rune::ColorScheme::Dark,
+            _ => rune::ColorScheme::System,
+        }
+    }
+
     pub fn target(&self) -> Option<Target> {
         if self.url.trim().is_empty() {
             return None;
@@ -43,7 +54,7 @@ impl Config {
     }
 }
 
-/// `homelab:9119` → `http://homelab:9119`; trailing slashes dropped.
+/// `homelab:9120` → `http://homelab:9120`; trailing slashes dropped.
 pub fn normalize_url(raw: &str) -> String {
     let raw = raw.trim().trim_end_matches('/');
     if raw.contains("://") { raw.to_owned() } else { format!("http://{raw}") }

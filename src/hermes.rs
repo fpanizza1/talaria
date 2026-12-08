@@ -353,6 +353,10 @@ pub struct Hermes {
     pub selected: Option<String>,
     list_inflight: bool,
     list_dirty: bool,
+    /// The backend predates Hermes 1.0's session listing (no `scope`): list with the old params.
+    list_legacy: bool,
+    /// The list call just failed once and was resent in the other format.
+    list_retried: bool,
     /// Runtime ids of chats resumed only to be renamed (their history isn't loaded).
     title_runtime: HashMap<String, String>,
     pub toast: Option<Toast>,
@@ -405,7 +409,7 @@ pub const PUSH_SETUP_PROMPT: &str = "Set up push notifications for the Talaria a
 
 1. Install it (this also replaces an older copy and enables it): `hermes plugins install fpanizza1/talaria-hermes-plugin --force --yes-deps --enable`
 2. If an older setup left `TALARIA_FCM_SERVICE_ACCOUNT` or `TALARIA_HOME_CHANNEL` in the .env, remove those lines: they are no longer used.
-3. Don't restart the gateway or the dashboard: Hermes loads the plugin by itself, and Talaria registers as soon as your reply finishes.
+3. Don't restart the gateway yourself (this chat runs in it): the install loads the plugin into the running gateway, and Talaria registers as soon as your reply finishes. If the install says a restart is needed, tell me in your reply instead.
 4. Reply with a one-line summary of what you did.";
 
 /// What the backend's talaria plugin (hermes-plugin/talaria) needs to push to this install: its id,
@@ -434,6 +438,8 @@ impl Hermes {
             selected: None,
             list_inflight: false,
             list_dirty: false,
+            list_legacy: false,
+            list_retried: false,
             title_runtime: HashMap::new(),
             toast: None,
             search_query: String::new(),
@@ -492,7 +498,10 @@ impl Hermes {
             return;
         }
         self.list_inflight = true;
-        self.call("session.list", json!({"limit": 300}), Pending::List);
+        // Hermes 1.0's gateway lists only live sessions unless asked for the stored ones, takes at
+        // most 200, and adds each row's preview only with `picker`; older backends refuse those params.
+        let params = if self.list_legacy { json!({"limit": 300}) } else { json!({"limit": 200, "scope": "stored", "picker": true}) };
+        self.call("session.list", params, Pending::List);
     }
 
     pub fn select(&mut self, id: Option<String>) {
@@ -1122,6 +1131,7 @@ impl Hermes {
         match why {
             Pending::List => {
                 self.list_inflight = false;
+                self.list_retried = false;
                 self.listed_once = true;
                 self.list_seq += 1;
                 let rows = r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1424,6 +1434,16 @@ impl Hermes {
         match why {
             Pending::List => {
                 self.list_inflight = false;
+                // Refused params: the backend speaks the other listing (older than 1.0, or newer than
+                // the one this ran against last). Resend once in that format.
+                if !self.list_retried {
+                    self.list_retried = true;
+                    self.list_legacy = !self.list_legacy;
+                    self.refresh_list();
+                    return;
+                }
+                self.list_retried = false;
+                self.toast(format!("Couldn't list chats: {msg}"), true);
             }
             Pending::Resume(id) => push(self, &id, format!("Couldn't open this chat: {msg}")),
             Pending::Create => push(self, DRAFT, format!("Couldn't start a chat: {msg}")),

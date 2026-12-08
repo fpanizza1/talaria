@@ -1,4 +1,5 @@
-//! The connection to a remote Hermes backend (`hermes serve` / `hermes dashboard`).
+//! The connection to a remote Hermes backend: the gateway's Webapp (`hermes webapp`), or the
+//! deprecated `hermes serve` / `hermes dashboard`, which speak the same protocol.
 //!
 //! One background thread owns the WebSocket to `/api/ws` (JSON-RPC 2.0). It forwards every
 //! inbound frame to the UI thread untouched and writes whatever the UI queues. It reconnects
@@ -28,7 +29,7 @@ pub enum Auth {
 
 #[derive(Clone, Debug)]
 pub struct Target {
-    /// Base URL, e.g. `http://homelab.lan:9119` (a reverse-proxy path prefix is fine).
+    /// Base URL, e.g. `http://homelab.lan:9120` (a reverse-proxy path prefix is fine).
     pub base: String,
     pub auth: Auth,
     /// A Cloudflare Access service token, when the backend sits behind Access.

@@ -1,7 +1,7 @@
 //! Talaria: a small, fast native client for a remote Hermes Agent (named for Hermes' winged sandals).
 //!
 //! A sidebar of chats (most recent first, optionally grouped by the channel they came in on) and
-//! the chat itself, talking to `hermes serve` / `hermes dashboard` over its `/api/ws` socket.
+//! the chat itself, talking to the Hermes gateway's Webapp (`hermes webapp`) over its `/api/ws` socket.
 
 #[cfg(target_os = "android")]
 mod android;
@@ -165,6 +165,8 @@ struct Form {
     username: TextEdit,
     password: TextEdit,
     password_mode: bool,
+    /// The Cloudflare Access fields show.
+    access: bool,
     access_id: TextEdit,
     access_secret: TextEdit,
 }
@@ -177,6 +179,7 @@ impl Form {
             username: TextEdit::new(cfg.username.clone()),
             password: TextEdit::new(cfg.password.clone()),
             password_mode: cfg.mode == "password",
+            access: !cfg.access_id.trim().is_empty(),
             access_id: TextEdit::new(cfg.access_id.clone()),
             access_secret: TextEdit::new(cfg.access_secret.clone()),
         }
@@ -206,8 +209,9 @@ impl State {
         self.cfg.token = f.token.text.trim().to_owned();
         self.cfg.username = f.username.text.trim().to_owned();
         self.cfg.password = f.password.text.clone();
-        self.cfg.access_id = f.access_id.text.trim().to_owned();
-        self.cfg.access_secret = f.access_secret.text.trim().to_owned();
+        // Switched off, the token is forgotten (as the fields are hidden, nothing would show it's set).
+        self.cfg.access_id = if f.access { f.access_id.text.trim().to_owned() } else { String::new() };
+        self.cfg.access_secret = if f.access { f.access_secret.text.trim().to_owned() } else { String::new() };
         config::save(&self.cfg);
         self.h.sessions.clear();
         self.h.chats.clear();
@@ -711,15 +715,15 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .build(k)
         .key("group");
 
-    let (dot, status) = match &s.h.conn {
-        Conn::Connected => (c.success.icon, host_of(&s.cfg.url)),
-        Conn::Connecting { last_error: Some(e), .. } => (c.warning.icon, format!("Reconnecting… {e}")),
-        Conn::Connecting { .. } => (c.warning.icon, "Connecting…".to_owned()),
-        Conn::Failed(e) => (c.danger.icon, e.clone()),
-        Conn::Idle => (c.text_faint, "Not connected".to_owned()),
+    // Settings; a dot when the connection is down, whose details are on that page.
+    let dot = match &s.h.conn {
+        Conn::Connected => None,
+        Conn::Connecting { .. } => Some(c.warning.icon),
+        Conn::Failed(_) => Some(c.danger.icon),
+        Conn::Idle => Some(c.text_faint),
     };
-    let footer = SidebarRow::new(status)
-        .avatar(el().size(8.0, 8.0).radius(4.0).fill(dot))
+    let mut footer = SidebarRow::new("Settings")
+        .icon(&GEAR)
         .height(SHORT_ROW)
         .selected(s.page == Page::Settings)
         .on_select(|s: &mut State, _| {
@@ -727,9 +731,11 @@ fn sidebar(s: &State, k: &Kit) -> El {
             s.page = Page::Settings;
             s.list_open = false;
             s.h.retry_push();
-        })
-        .build(k)
-        .key("connection");
+        });
+    if let Some(dot) = dot {
+        footer = footer.trailing(el().size(8.0, 8.0).radius(4.0).fill(dot));
+    }
+    let footer = footer.build(k).key("settings");
 
     let list = Rc::new(entries(s));
     let mut sb = Sidebar::new()
@@ -772,6 +778,12 @@ static CLOCK: rune::Icon = rune::Icon {
     name: "hermes-clock",
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 5V8L10 9.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
+};
+
+static GEAR: rune::Icon = rune::Icon {
+    name: "hermes-gear",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M6.9 2.5H9.1L9.5 4.1L10.8 4.8L12.4 4.3L13.5 6.2L12.3 7.3V8.7L13.5 9.8L12.4 11.7L10.8 11.2L9.5 11.9L9.1 13.5H6.9L6.5 11.9L5.2 11.2L3.6 11.7L2.5 9.8L3.7 8.7V7.3L2.5 6.2L3.6 4.3L5.2 4.8L6.5 4.1Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
 };
 
 static SPARK: rune::Icon = rune::Icon {
@@ -2031,32 +2043,93 @@ fn cron_form(s: &State, k: &Kit) -> El {
 // ------------------------------------------------------------------------------------ settings
 
 fn settings_page(s: &State, k: &Kit) -> El {
-    let c = &k.c;
-    let f = &s.form;
-    let label = |t: &str| text(t.to_owned()).font(k.ty.small_medium).color(c.text_muted);
-    let mut form = col()
+    let mut page = col()
         .w_full()
-        .max_w(460.0)
+        .max_w(520.0)
+        .gap(28.0)
+        .child(settings_section(k, "Connection", connection_section(s, k)))
+        .child(settings_section(k, "Appearance", appearance_section(s, k)));
+    if s.h.can_push() && s.h.conn == Conn::Connected {
+        page = page.child(settings_section(k, "Notifications", notifications_section(s, k)));
+    }
+    // Scrolls: on a phone the form outgrows the screen, more so above the soft keyboard.
+    col()
+        .key("settings-body")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .items_center()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(col().w_full().items_center().padding(24.0).pt(40.0).child(page))
+}
+
+/// A settings category: its heading over a card holding `body`.
+fn settings_section(k: &Kit, title: &str, body: El) -> El {
+    let c = &k.c;
+    col()
+        .w_full()
         .gap(8.0)
-        .child(text("Connect to Hermes").font(k.ty.body_medium).color(c.text_base))
-        .child(
-            text("Point this at a running hermes serve or hermes dashboard on another machine.")
+        .child(text(title.to_owned()).font(k.ty.small_medium).color(c.text_muted).px(4.0))
+        .child(col().w_full().gap(8.0).padding(16.0).radius(10.0).fill(c.layer_01).border(1.0, c.border_base).child(body))
+}
+
+/// The connection's state, as a dot, a line and (when it failed) the reason.
+fn connection_status(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let host = host_of(&s.cfg.url);
+    let (dot, title, detail) = match &s.h.conn {
+        Conn::Connected => (c.success.icon, format!("Connected to {host}"), None),
+        Conn::Connecting { last_error: Some(e), .. } => (c.warning.icon, format!("Reconnecting to {host}…"), Some(e.clone())),
+        Conn::Connecting { .. } => (c.warning.icon, format!("Connecting to {host}…"), None),
+        Conn::Failed(e) => (c.danger.icon, "Couldn't connect".to_owned(), Some(e.clone())),
+        Conn::Idle => (c.text_faint, "Not connected".to_owned(), None),
+    };
+    let mut status = col().w_full().gap(4.0).pb(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+            .child(text(title).font(k.ty.ui_medium).color(c.text_base).truncate().shrink().grow(1.0)),
+    );
+    if let Some(e) = detail {
+        status = status.child(text(e).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).pl(16.0));
+    }
+    // 9119 is the standalone dashboard's port, which Hermes 1.0 deprecates for the gateway's Webapp.
+    if s.h.conn != Conn::Connected && host.ends_with(":9119") {
+        status = status.child(
+            text("Port 9119 is hermes dashboard, which Hermes 1.0 deprecates. If it isn't running, connect to the gateway's Webapp instead (hermes webapp, port 9120).")
                 .font(k.ty.small)
                 .color(c.text_muted)
                 .wrap()
-                .pb(8.0),
-        )
+                .pl(16.0),
+        );
+    }
+    status.key("conn-status")
+}
+
+/// Where Hermes is and how to sign in to it.
+fn connection_section(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let f = &s.form;
+    let label = |t: &str| text(t.to_owned()).font(k.ty.small_medium).color(c.text_muted);
+    let hint = |t: &str| text(t.to_owned()).font(k.ty.small).color(c.text_faint).wrap();
+    let mut form = col()
+        .w_full()
+        .gap(8.0)
+        .child(connection_status(s, k))
         .child(label("Backend URL"))
         .child(
             TextInput::new(&f.url)
                 .label("Backend URL")
-                .placeholder("http://homelab.lan:9119")
+                .placeholder("http://homelab.lan:9120")
                 .width(None)
                 .on_edit(|s: &mut State| &mut s.form.url)
                 .on_submit(|s: &mut State, _| s.save_form())
                 .build(k)
                 .key("url"),
         )
+        .child(hint("The Hermes gateway's Webapp (hermes webapp, port 9120) on another machine."))
         .child(label("Authentication").pt(8.0))
         .child(
             SegmentedControl::new(&["Session token", "Username & password"], Some(usize::from(f.password_mode)))
@@ -2088,12 +2161,7 @@ fn settings_page(s: &State, k: &Kit) -> El {
                     .build(k)
                     .key("pass"),
             )
-            .child(
-                text("The backend's built-in username/password sign-in (HERMES_DASHBOARD_BASIC_AUTH_*).")
-                    .font(k.ty.small)
-                    .color(c.text_faint)
-                    .wrap(),
-            );
+            .child(hint("The Webapp's password sign-in (set with hermes webapp password)."));
     } else {
         form = form
             .child(
@@ -2107,69 +2175,89 @@ fn settings_page(s: &State, k: &Kit) -> El {
                     .build(k)
                     .key("token"),
             )
+            .child(hint("The backend's HERMES_DASHBOARD_SESSION_TOKEN."));
+    }
+    form = form.child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .pt(8.0)
             .child(
-                text("The backend's HERMES_DASHBOARD_SESSION_TOKEN.").font(k.ty.small).color(c.text_faint).wrap(),
-            );
-    }
-    form = form
-        .child(label("Cloudflare Access (optional)").pt(8.0))
-        .child(
-            TextInput::new(&f.access_id)
-                .label("Access client ID")
-                .placeholder("Client ID")
-                .width(None)
-                .on_edit(|s: &mut State| &mut s.form.access_id)
-                .build(k)
-                .key("access-id"),
-        )
-        .child(
-            TextInput::new(&f.access_secret)
-                .label("Access client secret")
-                .placeholder("Client secret")
-                .secure()
-                .width(None)
-                .on_edit(|s: &mut State| &mut s.form.access_secret)
-                .on_submit(|s: &mut State, _| s.save_form())
-                .build(k)
-                .key("access-secret"),
-        )
-        .child(
-            text("For a backend behind Cloudflare Access: a service token (Zero Trust › Access › Service auth) that the application's Service Auth policy allows.")
-                .font(k.ty.small)
-                .color(c.text_faint)
-                .wrap(),
-        );
-    let mut buttons = row().gap(8.0).pt(8.0).child(
-        Button::new("Connect").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.save_form()).build(k).key("connect"),
+                col()
+                    .gap(2.0)
+                    .shrink()
+                    .grow(1.0)
+                    .child(text("Behind Cloudflare Access").font(k.ty.small_medium).color(c.text_muted))
+                    .child(hint("Sign in to Access with a service token as well.")),
+            )
+            .child(
+                Switch::new(f.access)
+                    .label("Behind Cloudflare Access")
+                    .hide_label()
+                    .on_toggle(|s: &mut State| s.form.access = !s.form.access)
+                    .build(k)
+                    .key("access"),
+            ),
     );
-    if s.cfg.target().is_some() {
-        buttons = buttons
-            .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| {
-                s.page = Page::Chat;
-                s.list_open = true;
-            }).build(k).key("cancel"));
+    if f.access {
+        form = form
+            .child(
+                TextInput::new(&f.access_id)
+                    .label("Access client ID")
+                    .placeholder("Client ID")
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.form.access_id)
+                    .build(k)
+                    .key("access-id"),
+            )
+            .child(
+                TextInput::new(&f.access_secret)
+                    .label("Access client secret")
+                    .placeholder("Client secret")
+                    .secure()
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.form.access_secret)
+                    .on_submit(|s: &mut State, _| s.save_form())
+                    .build(k)
+                    .key("access-secret"),
+            )
+            .child(hint("A service token (Zero Trust › Access › Service auth) that the application's Service Auth policy allows."));
     }
-    form = form.child(buttons);
-    let problem = match &s.h.conn {
-        Conn::Failed(e) => Some(e.clone()),
-        Conn::Connecting { last_error: Some(e), .. } => Some(e.clone()),
-        _ => None,
+    let connected = s.h.conn == Conn::Connected;
+    form.child(
+        row().gap(8.0).pt(8.0).child(
+            Button::new(if connected { "Save and reconnect" } else { "Connect" })
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut State| s.save_form())
+                .build(k)
+                .key("connect"),
+        ),
+    )
+}
+
+/// Light, dark, or as the system is; applies (and saves) at once.
+fn appearance_section(s: &State, k: &Kit) -> El {
+    let picked = match s.cfg.color_scheme() {
+        rune::ColorScheme::System => 0,
+        rune::ColorScheme::Light => 1,
+        rune::ColorScheme::Dark => 2,
     };
-    if let Some(e) = problem {
-        form = form.child(text(e).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).pt(4.0));
-    }
-    if s.h.can_push() && s.h.conn == Conn::Connected {
-        form = form.child(notifications_section(s, k));
-    }
-    // Scrolls: on a phone the form outgrows the screen, more so above the soft keyboard.
     col()
-        .key("settings-body")
         .w_full()
-        .h_full()
-        .min_h(0.0)
-        .items_center()
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(col().w_full().items_center().padding(24.0).pt(48.0).child(form))
+        .gap(6.0)
+        .child(
+            SegmentedControl::new(&["System", "Light", "Dark"], Some(picked))
+                .label("Appearance")
+                .width(None)
+                .on_pick(|s: &mut State, i, tx| {
+                    s.cfg.theme = ["", "light", "dark"][i.min(2)].to_owned();
+                    config::save(&s.cfg);
+                    tx.set_color_scheme(s.cfg.color_scheme());
+                })
+                .build(k)
+                .key("theme"),
+        )
 }
 
 /// Push notifications on the connected Hermes: on, or a button that has Hermes set them up.
@@ -2209,9 +2297,8 @@ fn notifications_section(s: &State, k: &Kit) -> El {
         );
     }
     col()
+        .w_full()
         .gap(6.0)
-        .pt(20.0)
-        .child(text("Notifications").font(k.ty.small_medium).color(c.text_muted))
         .child(text(status).font(k.ty.small).color(color).wrap().selectable(true))
         .child(buttons)
 }
@@ -2269,7 +2356,11 @@ fn insets(cx: &Cx<State>) -> ([f32; 4], f32) {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = cx.system_dark();
+    let dark = match s.cfg.color_scheme() {
+        rune::ColorScheme::Light => false,
+        rune::ColorScheme::Dark => true,
+        rune::ColorScheme::System => cx.system_dark(),
+    };
     let k = kit(dark);
     // Popups (the model picker, the chat menu) mount here, over everything.
     let mut layer = Vec::new();
@@ -2290,7 +2381,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Chat => chat_pane(s, &k, dark, cx.hover_none(), &mut layer),
     };
     let title = match s.h.selected.as_deref() {
-        _ if s.page == Page::Settings => "Connection".to_owned(),
+        _ if s.page == Page::Settings => "Settings".to_owned(),
         _ if s.page == Page::Cron => "Scheduled tasks".to_owned(),
         _ if s.page == Page::Skills => "Skills".to_owned(),
         None => "New chat".to_owned(),
@@ -2621,7 +2712,8 @@ pub fn run() {
             }
         }
     });
-    app.init(move || new_state(net, cfg))
+    app.color_scheme(cfg.color_scheme())
+    .init(move || new_state(net, cfg))
     .on_ready(move |_| handle.update(|s, _| s.connect()))
     .run();
 }

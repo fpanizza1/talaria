@@ -42,18 +42,21 @@ Named for Hermes' winged sandals.
 cargo run --release
 ```
 
-First launch opens **Connection**: enter the backend URL (for example `http://homelab.lan:9119`) and either
+First launch opens **Settings**: enter the backend URL (for example `http://homelab.lan:9120`) and either
 
 - **Session token**: the backend's `HERMES_DASHBOARD_SESSION_TOKEN`, or
-- **Username & password**: the backend's built-in sign-in (`HERMES_DASHBOARD_BASIC_AUTH_*`).
+- **Username & password**: the Webapp's password sign-in (`hermes webapp password`, or `HERMES_DASHBOARD_BASIC_AUTH_*`).
 
-Behind **Cloudflare Access**, also fill in *Cloudflare Access*: the client ID and secret of a
+Behind **Cloudflare Access**, also turn on *Behind Cloudflare Access* and fill in the client ID and secret of a
 service token (Zero Trust › Access › Service credentials › Service Tokens), allowed by a policy
 with the **Service Auth** action on the backend's Access application. They go out as
 `CF-Access-Client-Id` / `CF-Access-Client-Secret` on every request and the socket upgrade.
 
-The backend is `hermes serve` (or `hermes dashboard`) on the other machine, bound to a reachable
-address. See the Hermes docs, *Web Dashboard → Connecting Hermes Desktop to a remote backend*.
+The backend is the Hermes gateway's **Webapp** on the other machine (Hermes 1.0+), default port 9120:
+register its address with `hermes webapp register --lan` (or `--public-url <url>` behind a proxy), then
+run `hermes webapp --host 0.0.0.0`. The Webapp only answers requests addressed to a registered
+host name, so use that same address in Talaria. The deprecated `hermes dashboard` / `hermes serve`
+(port 9119) speak the same protocol and still work while Hermes ships them.
 `HERMES_URL` / `HERMES_TOKEN` environment variables override the saved settings.
 
 Settings live in `%APPDATA%\talaria\config.json` (`~/.config/talaria/` elsewhere). Like
@@ -151,7 +154,7 @@ on Rune's first frame, Rune's own `android-hello` included; use a real device.
 
 ```sh
 cargo run -- --snap target/demo.png --scene demo      # also: grouped, settings, search, rename, cron, models, idle, list, draft, edit, rewind, menu, fork, ask, table, slash, update, updating
-cargo run --example probe -- http://127.0.0.1:9119 <token | pw:user:pass> [--search WORD] [--write]
+cargo run --example probe -- http://127.0.0.1:9120 <token | pw:user:pass> [--search WORD] [--write]
 ```
 
 The probe is read-only unless `--write`, which renames a chat and renames it back, then archives

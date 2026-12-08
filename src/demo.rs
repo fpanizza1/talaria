@@ -19,7 +19,7 @@ fn event(s: &mut State, kind: &str, sid: &str, payload: Value) {
 }
 
 fn connected(s: &mut State) {
-    s.cfg.url = "http://homelab.lan:9119".into();
+    s.cfg.url = "http://homelab.lan:9120".into();
     // Sends client.capabilities (1), session.list (2), the activity listing (3) and model.options (4).
     s.h.on_inbound(Inbound::Connected);
     let rows = [
@@ -195,7 +195,7 @@ fn grouped(s: &mut State) {
 fn settings(s: &mut State) {
     s.page = crate::Page::Settings;
     s.list_open = false;
-    s.form.url = rune::TextEdit::new("http://homelab.lan:9119");
+    s.form.url = rune::TextEdit::new("http://homelab.lan:9120");
 }
 
 /// The chat list as a phone shows it, full screen (`--size 390x844`); wide windows show the demo.
