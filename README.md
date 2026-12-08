@@ -56,6 +56,18 @@ Hermes Desktop, the credential is stored in plain text there.
 
 Keys: `Ctrl+N` new chat, `Enter` send, `Shift+Enter` new line, the sidebar toggle shortcut hides the panel.
 
+## Windows installer
+
+```sh
+bash windows/build.sh   # target/windows/talaria-<version>-windows-x64-setup.exe, plus the portable .exe
+```
+
+Builds the release exe and wraps it with Inno Setup 6 (`winget install JRSoftware.InnoSetup`;
+`windows/talaria.iss`). The installer needs no admin rights: it installs for the current user under
+`%LOCALAPPDATA%\Programs\Talaria`, adds a Start menu entry (a desktop shortcut is optional) and an
+uninstaller, and upgrades an earlier install in place. Uninstalling leaves the settings in
+`%APPDATA%	alaria`.
+
 ## Android
 
 ```sh
@@ -122,6 +134,7 @@ on Rune's first frame, Rune's own `android-hello` included; use a real device.
 | `src/hermes.rs` | Sessions, transcripts and the protocol (`session.list/resume/create`, `prompt.submit`, events, approvals; edits are a truncating `prompt.submit`, rewinds `session.undo` per turn, forks `session.branch`) |
 | `src/lib.rs` | The UI (rune-kit `SplitView`, virtualised `Sidebar`, `Markdown`, `TextArea`) and `run()`; `src/main.rs` calls it on desktop |
 | `android/` | `AndroidManifest.xml` and `build.sh`, which packages the APK |
+| `windows/` | The Inno Setup script and `build.sh`, which builds the installer |
 | `hermes-plugin/talaria` | The Hermes plugin: push hooks, the `talaria` platform, and the app's registration API |
 | `relay/` | The push relay (Cloudflare Worker): forwards sealed pushes to FCM |
 | `src/demo.rs` | Headless scenes fed with fake backend frames |
