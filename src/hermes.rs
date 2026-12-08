@@ -16,6 +16,9 @@ use crate::net::{Inbound, Net};
 /// The key of the not-yet-created chat that "New chat" opens.
 pub const DRAFT: &str = "";
 
+/// The cron delivery target that reaches this app: the backend's `talaria` push platform.
+pub const DELIVER_HERE: &str = "talaria";
+
 #[derive(Clone, Debug)]
 pub struct SessionRow {
     /// The stored session id.
@@ -84,7 +87,10 @@ pub fn channel_label(source: &str) -> String {
 }
 
 pub enum Item {
-    User(String),
+    /// What the user sent, and its stored row (from a resumed transcript): the durable address
+    /// an edit truncates at. `None` for messages sent here, and after a rewind (which rewrites
+    /// the rows, so every id read earlier is stale).
+    User { text: String, row_id: Option<i64> },
     Assistant { text: String, streaming: bool },
     Tool { id: String, name: String, context: String, summary: String, done: bool },
     Notice(String),
@@ -128,6 +134,8 @@ pub struct Chat {
     queued: Vec<String>,
     /// The model this chat runs on, `(provider, model)`, as the backend last reported it.
     pub model: Option<(String, String)>,
+    /// A rewind (`session.undo`, once per removed turn) is on the wire.
+    pub rewinding: bool,
 }
 
 impl Chat {
@@ -139,6 +147,32 @@ impl Chat {
         })
     }
 
+    /// Every user turn: the backend counts truncation ordinals and `session.undo` in these.
+    pub fn turns(&self) -> usize { self.items.iter().filter(|i| matches!(i, Item::User { .. })).count() }
+
+    /// User turns from the start up to and including item `index`.
+    pub fn turns_through(&self, index: usize) -> usize {
+        self.items.iter().take(index + 1).filter(|i| matches!(i, Item::User { .. })).count()
+    }
+
+    /// The index of user turn `turn` (0-based).
+    fn turn_index(&self, turn: usize) -> Option<usize> {
+        self.items.iter().enumerate().filter(|(_, i)| matches!(i, Item::User { .. })).nth(turn).map(|(i, _)| i)
+    }
+
+    /// Drops user turn `turn` and everything after it. Rows are rewritten by the backend's
+    /// truncation, so the ids still held are stale: edits fall back to ordinals until a resume.
+    fn cut_at_turn(&mut self, turn: usize) {
+        if let Some(i) = self.turn_index(turn) {
+            self.items.truncate(i);
+        }
+        for item in self.items.iter_mut() {
+            if let Item::User { row_id, .. } = item {
+                *row_id = None;
+            }
+        }
+    }
+
     fn seal_assistant(&mut self) {
         if let Some(Item::Assistant { streaming, .. }) = self.items.last_mut() {
             *streaming = false;
@@ -148,7 +182,7 @@ impl Chat {
     fn streamed_this_turn(&self) -> bool {
         for item in self.items.iter().rev() {
             match item {
-                Item::User(_) => return false,
+                Item::User { .. } => return false,
                 Item::Assistant { text, .. } if !text.is_empty() => return true,
                 _ => {}
             }
@@ -181,12 +215,23 @@ enum Pending {
     /// `config.set model` for a chat: what it was before (to undo a refusal), and whether the
     /// chat's queued first message waits for it (a new chat's pick lands before its first turn).
     ModelSet { chat: String, before: Option<(String, String)>, flush: bool },
+    /// A truncating `prompt.submit` (an edited message), with its params for a resend.
+    Edit { chat: String, params: Value },
+    /// A `session.undo`, and how many more turns the rewind still drops after it.
+    Undo { chat: String, remaining: usize },
+    /// `session.branch` of a chat, to keep its first `keep_turns` user turns.
+    Branch { parent: String, keep_turns: usize },
     /// A page of `/api/sessions`, for each chat's last activity time.
     Activity(usize),
     CronList,
     CronAct(String),
     CronAdd,
     CronRun(String),
+    SkillList,
+    /// `PUT /api/skills/toggle`, and the state it switched from (restored on a refusal).
+    SkillToggle { name: String, was: bool },
+    /// `POST /api/plugins/talaria/register`.
+    PushRegister,
     Ignore,
 }
 
@@ -233,6 +278,28 @@ pub struct Cron {
     pub add_error: Option<String>,
 }
 
+/// A skill installed on the backend (`/api/skills`): instructions the agent can load when a
+/// task calls for them. Disabled ones stay installed but aren't offered to new sessions.
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub enabled: bool,
+    /// `bundled`, `hub`, `external` or `agent` (written by Hermes itself).
+    pub provenance: String,
+    pub usage: u64,
+}
+
+#[derive(Default)]
+pub struct Skills {
+    pub list: Vec<Skill>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Skills with a toggle on the wire.
+    pub busy: Vec<String>,
+}
+
 pub struct Hermes {
     net: Net,
     next_id: u64,
@@ -258,11 +325,57 @@ pub struct Hermes {
     pub search_hits: Vec<SearchHit>,
     pub searching: bool,
     pub cron: Cron,
+    pub skills: Skills,
     pub models: Models,
     /// The model picked for the next new chat, before it exists.
     pub draft_model: Option<(String, String)>,
     /// System notifications to post (when the window isn't focused): chat id, title, body.
     pub notices: Vec<(String, String, String)>,
+    /// Bumped by each session listing that arrives.
+    pub list_seq: u64,
+    /// A chat to open in the UI (a fork, once it exists).
+    pub open_request: Option<String>,
+    /// A fork is on the wire.
+    pub forking: bool,
+    /// A popup to show over the chat: title, detail, whether it is an error (a fork's outcome).
+    pub flash: Option<(String, String, bool)>,
+    /// This install's push registration (Android), sent to the backend's talaria plugin on every
+    /// connect so Hermes can notify this phone.
+    push: Option<PushRegistration>,
+    /// Whether that registration reached the backend's talaria plugin.
+    pub push_state: PushState,
+}
+
+/// Push notifications on the connected backend, as this install's last registration found them.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum PushState {
+    /// Not registered yet (no registration to send, or not connected).
+    #[default]
+    Unknown,
+    /// Registered: Hermes notifies this phone.
+    On,
+    /// The backend has no talaria plugin (its register route answered 404).
+    NoPlugin,
+    /// The registration failed otherwise.
+    Failed(String),
+}
+
+/// The prompt Settings' "Set up on Hermes" puts in a new chat's composer (the user sends it): Hermes installs its side of push notifications.
+pub const PUSH_SETUP_PROMPT: &str = "Set up push notifications for the Talaria app (the client I'm using right now) on this Hermes. It needs only the `talaria` plugin: no keys, tokens or env variables, since the app registers itself once the plugin is there.
+
+1. Install it (this also replaces an older copy and enables it): `hermes plugins install fpanizza1/talaria-hermes-plugin --force --yes-deps --enable`
+2. If an older setup left `TALARIA_FCM_SERVICE_ACCOUNT` or `TALARIA_HOME_CHANNEL` in the .env, remove those lines: they are no longer used.
+3. Don't restart the gateway or the dashboard: Hermes loads the plugin by itself, and Talaria registers as soon as your reply finishes.
+4. Reply with a one-line summary of what you did.";
+
+/// What the backend's talaria plugin (hermes-plugin/talaria) needs to push to this install: its id,
+/// its FCM token, the base64 AES-256 key pushes are sealed with, and a name for the device list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PushRegistration {
+    pub device: String,
+    pub token: String,
+    pub key: String,
+    pub name: String,
 }
 
 impl Hermes {
@@ -287,9 +400,16 @@ impl Hermes {
             search_hits: Vec::new(),
             searching: false,
             cron: Cron::default(),
+            skills: Skills::default(),
             models: Models::default(),
             draft_model: None,
             notices: Vec::new(),
+            list_seq: 0,
+            open_request: None,
+            forking: false,
+            flash: None,
+            push: None,
+            push_state: PushState::Unknown,
         }
     }
 
@@ -363,7 +483,7 @@ impl Hermes {
         }
         let key = self.selected.clone().unwrap_or_default();
         let chat = self.chats.entry(key.clone()).or_default();
-        chat.items.push(Item::User(text.clone()));
+        chat.items.push(Item::User { text: text.clone(), row_id: None });
         chat.running = true;
         chat.activity = Some("Sending…".into());
         if let Some(rt) = chat.runtime_id.clone() {
@@ -414,6 +534,97 @@ impl Hermes {
             c.questions.iter().map(|q| (q.qid.clone(), Value::String(q.answer.text.trim().to_owned()))).collect();
         c.outcome = Some("answered".into());
         self.respond(&request, json!({"answers": answers, "outcome": "submitted"}));
+    }
+
+    // ------------------------------------------------------------ edit, rewind, fork
+
+    /// Whether a chat's transcript can be rewritten now (edit, rewind): it is live and idle.
+    pub fn can_rewrite(&self, chat: &str) -> bool {
+        self.conn == Conn::Connected
+            && self.chats.get(chat).is_some_and(|c| c.runtime_id.is_some() && !c.running && !c.rewinding && !c.loading && c.queued.is_empty())
+    }
+
+    /// Whether a chat can be forked now: it is live (a running turn is fine: the fork copies
+    /// what is stored so far).
+    pub fn can_fork(&self, chat: &str) -> bool {
+        self.conn == Conn::Connected && !self.forking && self.chats.get(chat).is_some_and(|c| c.runtime_id.is_some() && !c.rewinding && !c.loading)
+    }
+
+    /// Replaces user message `index` with `text`: the backend drops that turn and everything
+    /// after it, then runs `text` in its place (`prompt.submit` with a truncation target).
+    pub fn edit(&mut self, chat_id: &str, index: usize, text: &str) {
+        let text = text.trim().to_owned();
+        if text.is_empty() || !self.can_rewrite(chat_id) {
+            return;
+        }
+        let chat = self.chats.get_mut(chat_id).unwrap();
+        let Some(Item::User { row_id, .. }) = chat.items.get(index) else { return };
+        let row_id = *row_id;
+        let turn = chat.turns_through(index) - 1;
+        let later = chat.turns() - turn - 1;
+        let rt = chat.runtime_id.clone().unwrap();
+        // Explicit consent for each kind of cut, as Hermes Desktop sends it: the stored row is
+        // the durable target; the ordinal is the fallback for messages sent since the resume.
+        let mut params = json!({"session_id": rt, "text": text, "confirm_truncate": true});
+        match row_id {
+            Some(id) => {
+                params["truncate_before_row_id"] = json!(id);
+                params["confirm_empty_truncate"] = json!(true);
+            }
+            None => {
+                params["truncate_before_user_ordinal"] = json!(turn);
+                if turn == 0 {
+                    params["confirm_empty_truncate"] = json!(true);
+                }
+            }
+        }
+        if later > 0 {
+            params["confirm_deep_truncate"] = json!(true);
+        }
+        chat.cut_at_turn(turn);
+        chat.items.push(Item::User { text, row_id: None });
+        chat.running = true;
+        chat.activity = Some("Sending…".into());
+        self.call("prompt.submit", params.clone(), Pending::Edit { chat: chat_id.to_owned(), params });
+        self.bump(chat_id);
+    }
+
+    /// Takes a chat back to its first `keep_turns` user turns, dropping the rest: one
+    /// `session.undo` (which drops the last turn) per removed turn, one after another.
+    pub fn rewind(&mut self, chat_id: &str, keep_turns: usize) {
+        if !self.can_rewrite(chat_id) {
+            return;
+        }
+        let chat = self.chats.get_mut(chat_id).unwrap();
+        let remove = chat.turns().saturating_sub(keep_turns);
+        if remove == 0 {
+            return;
+        }
+        chat.cut_at_turn(keep_turns);
+        chat.rewinding = true;
+        let rt = chat.runtime_id.clone().unwrap();
+        self.call("session.undo", json!({"session_id": rt}), Pending::Undo { chat: chat_id.to_owned(), remaining: remove - 1 });
+    }
+
+    /// Forks a chat into a new one holding its first `keep_turns` user turns (and their
+    /// replies): `session.branch`, then a rewind of the new chat past that point.
+    pub fn fork(&mut self, chat_id: &str, keep_turns: usize) {
+        if !self.can_fork(chat_id) {
+            return;
+        }
+        let rt = self.chats[chat_id].runtime_id.clone().unwrap();
+        self.forking = true;
+        self.call("session.branch", json!({"session_id": rt}), Pending::Branch { parent: chat_id.to_owned(), keep_turns });
+    }
+
+    /// Something went wrong mid-rewrite: reload the chat as the backend has it.
+    fn resync(&mut self, chat_id: &str) {
+        if let Some(chat) = self.chats.get_mut(chat_id) {
+            chat.rewinding = false;
+            chat.running = false;
+            chat.activity = None;
+        }
+        self.resume(chat_id);
     }
 
     // ------------------------------------------------------------ rename, archive, search
@@ -478,6 +689,37 @@ impl Hermes {
         self.http("GET", path, None, Pending::Search(q), Some(std::time::Duration::from_millis(250)));
     }
 
+    /// Keeps this install's push registration and sends it to the backend (again when it changed).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn set_push(&mut self, push: PushRegistration) {
+        if self.push.as_ref() == Some(&push) {
+            return;
+        }
+        self.push = Some(push);
+        self.register_push();
+    }
+
+    /// `POST /api/plugins/talaria/register`. A backend without the plugin answers 404: no pushes
+    /// there, and nothing to show for it.
+    pub fn register_push(&mut self) {
+        let Some(p) = self.push.clone() else { return };
+        if self.conn != Conn::Connected || self.pending.values().any(|w| matches!(w, Pending::PushRegister)) {
+            return;
+        }
+        let body = json!({"device": p.device, "token": p.token, "key": p.key, "name": p.name});
+        self.http("POST", "/api/plugins/talaria/register".into(), Some(body), Pending::PushRegister, None);
+    }
+
+    /// Registers again if the last try found no plugin or failed.
+    pub fn retry_push(&mut self) {
+        if matches!(self.push_state, PushState::NoPlugin | PushState::Failed(_)) {
+            self.register_push();
+        }
+    }
+
+    /// Whether this install can get pushes at all (Android, with an FCM token).
+    pub fn can_push(&self) -> bool { self.push.is_some() }
+
     fn http(&mut self, method: &'static str, path: String, body: Option<Value>, why: Pending, debounce: Option<std::time::Duration>) {
         let id = self.next_id;
         self.next_id += 1;
@@ -512,10 +754,53 @@ impl Hermes {
     }
 
     /// Runs a job now, through the gateway (so it delivers where the job says).
+    /// Delivers a job's results to this app from now on: a push through the backend's `talaria`
+    /// platform (the plugin in hermes-plugin/talaria).
+    pub fn cron_deliver_here(&mut self, job: &str) {
+        self.cron.busy.push(job.to_owned());
+        let path = format!("/api/cron/jobs/{}", url::form_urlencoded::byte_serialize(job.as_bytes()).collect::<String>());
+        self.http("PUT", path, Some(json!({"updates": {"deliver": DELIVER_HERE}})), Pending::CronAct(job.to_owned()), None);
+    }
+
     pub fn cron_run(&mut self, job: &str) {
         self.cron.busy.push(job.to_owned());
         let path = format!("/api/cron/jobs/{}/trigger", url::form_urlencoded::byte_serialize(job.as_bytes()).collect::<String>());
         self.http("POST", path, None, Pending::CronRun(job.to_owned()), None);
+    }
+
+    // ------------------------------------------------------------ skills
+
+    pub fn skills_refresh(&mut self) {
+        if self.conn != Conn::Connected || self.skills.loading {
+            return;
+        }
+        self.skills.loading = true;
+        self.http("GET", "/api/skills".into(), None, Pending::SkillList, None);
+    }
+
+    /// Enables or disables a skill for the profile (new sessions pick it up). Shown at once;
+    /// undone if the backend refuses.
+    pub fn skill_toggle(&mut self, name: &str, enabled: bool) {
+        if self.conn != Conn::Connected || self.skills.busy.iter().any(|b| b == name) {
+            return;
+        }
+        let Some(skill) = self.skills.list.iter_mut().find(|s| s.name == name) else { return };
+        let was = std::mem::replace(&mut skill.enabled, enabled);
+        self.skills.busy.push(name.to_owned());
+        self.http(
+            "PUT",
+            "/api/skills/toggle".into(),
+            Some(json!({"name": name, "enabled": enabled})),
+            Pending::SkillToggle { name: name.to_owned(), was },
+            None,
+        );
+    }
+
+    fn skill_restore(&mut self, name: &str, was: bool) {
+        self.skills.busy.retain(|b| b != name);
+        if let Some(s) = self.skills.list.iter_mut().find(|s| s.name == name) {
+            s.enabled = was;
+        }
     }
 
     /// Moves a session to the top: it is now the most recently active.
@@ -528,6 +813,11 @@ impl Hermes {
     /// Most recent activity first. The backend's own order (`last_active`) also moves a chat up
     /// when it is merely opened, so the list is ordered here: by the last message's time from the
     /// REST listing, then by what this client sees happen. Stable, so ties keep the backend's order.
+    /// When a chat last had a message (Unix seconds), falling back to when it started.
+    pub fn last_activity(&self, r: &SessionRow) -> f64 {
+        self.activity.get(&r.id).copied().unwrap_or(r.started_at)
+    }
+
     fn sort_sessions(&mut self) {
         let key = |r: &SessionRow| self.activity.get(&r.id).copied().unwrap_or(r.started_at);
         let mut rows = std::mem::take(&mut self.sessions);
@@ -607,12 +897,17 @@ impl Hermes {
                 self.title_runtime.clear();
                 self.cron.loading = false;
                 self.cron.busy.clear();
+                self.skills.loading = false;
+                self.skills.busy.clear();
                 self.searching = false;
+                self.forking = false;
                 for chat in self.chats.values_mut() {
                     chat.runtime_id = None;
                     chat.loading = false;
+                    chat.rewinding = false;
                 }
                 self.call("client.capabilities", json!({"server_requests": true}), Pending::Ignore);
+                self.register_push();
                 self.refresh_list();
                 self.load_activity(0);
                 self.models.loading = false;
@@ -622,6 +917,9 @@ impl Hermes {
                 }
                 if self.cron.loaded {
                     self.cron_refresh();
+                }
+                if self.skills.loaded {
+                    self.skills_refresh();
                 }
             }
             Inbound::Disconnected { reason, retry_in } => {
@@ -677,6 +975,7 @@ impl Hermes {
             Pending::List => {
                 self.list_inflight = false;
                 self.listed_once = true;
+                self.list_seq += 1;
                 let rows = r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
                 self.sessions = rows
                     .iter()
@@ -865,7 +1164,86 @@ impl Hermes {
                     self.cron_refresh();
                 }
             }
-            Pending::Submit(_) | Pending::Ignore => {}
+            Pending::SkillList => {
+                self.skills.loading = false;
+                self.skills.loaded = true;
+                match r.as_array() {
+                    Some(a) => {
+                        self.skills.error = None;
+                        let mut list: Vec<Skill> = a.iter().filter_map(skill).collect();
+                        list.sort_by(|a, b| (a.category.is_empty(), &a.category, &a.name).cmp(&(b.category.is_empty(), &b.category, &b.name)));
+                        self.skills.list = list;
+                    }
+                    None => self.skills.error = Some("The backend sent no skill list".into()),
+                }
+            }
+            Pending::SkillToggle { name, was } => {
+                if r.get("ok").and_then(Value::as_bool) == Some(false) {
+                    self.skill_restore(&name, was);
+                    let e = str_of(&r, "error");
+                    self.toast(if e.is_empty() { format!("The backend refused to change {name}") } else { e }, true);
+                } else {
+                    self.skills.busy.retain(|b| *b != name);
+                    if let (Some(on), Some(s)) = (r.get("enabled").and_then(Value::as_bool), self.skills.list.iter_mut().find(|s| s.name == name)) {
+                        s.enabled = on;
+                    }
+                }
+            }
+            Pending::Undo { chat, remaining } => {
+                let removed = r.get("removed").and_then(Value::as_u64).unwrap_or(0);
+                let rt = self.chats.get(&chat).and_then(|c| c.runtime_id.clone());
+                match rt {
+                    // Nothing left to drop (the backend's history was shorter than shown): done.
+                    Some(rt) if remaining > 0 && removed > 0 => {
+                        self.call("session.undo", json!({"session_id": rt}), Pending::Undo { chat, remaining: remaining - 1 });
+                    }
+                    _ => {
+                        if let Some(c) = self.chats.get_mut(&chat) {
+                            c.rewinding = false;
+                        }
+                        self.refresh_list();
+                    }
+                }
+            }
+            Pending::Branch { parent, keep_turns } => {
+                self.forking = false;
+                let rt = str_of(&r, "session_id");
+                let stored = str_of(&r, "stored_session_id");
+                if rt.is_empty() || stored.is_empty() {
+                    self.flash = Some(("Couldn't fork the chat".into(), "The backend didn't open the new chat".into(), true));
+                    return;
+                }
+                let chat = Chat {
+                    runtime_id: Some(rt.clone()),
+                    items: r.get("messages").and_then(Value::as_array).map(|m| transcript(m)).unwrap_or_default(),
+                    model: model_of(r.get("info")).or_else(|| self.chats.get(&parent).and_then(|c| c.model.clone())),
+                    ..Default::default()
+                };
+                // The backend copies only what it stored: a parent with fewer turns than shown keeps them all.
+                let rewind = chat.turns() > keep_turns;
+                self.runtime.insert(rt, stored.clone());
+                self.chats.insert(stored.clone(), chat);
+                let source = self.row(&parent).map(|p| p.source.clone()).unwrap_or_else(|| "gui".into());
+                let preview = self.row(&parent).map(|p| p.preview.clone()).unwrap_or_default();
+                self.sessions.retain(|s| s.id != stored);
+                self.sessions.insert(0, SessionRow {
+                    id: stored.clone(),
+                    title: str_of(&r, "title"),
+                    preview,
+                    source,
+                    started_at: now(),
+                    message_count: r.get("message_count").and_then(Value::as_u64).unwrap_or(0),
+                });
+                self.activity.insert(stored.clone(), now());
+                if rewind {
+                    self.rewind(&stored, keep_turns);
+                }
+                self.open_request = Some(stored.clone());
+                let title = self.row(&stored).map(|r| r.display_title().to_owned()).unwrap_or_default();
+                self.flash = Some(("Chat forked".into(), title, false));
+            }
+            Pending::PushRegister => self.push_state = PushState::On,
+            Pending::Submit(_) | Pending::Edit { .. } | Pending::Ignore => {}
         }
     }
 
@@ -884,6 +1262,23 @@ impl Hermes {
             Pending::Resume(id) => push(self, &id, format!("Couldn't open this chat: {msg}")),
             Pending::Create => push(self, DRAFT, format!("Couldn't start a chat: {msg}")),
             Pending::Submit(id) => push(self, &id, msg),
+            Pending::Edit { chat, mut params } => {
+                // A backend from before confirm_deep_truncate refuses the unknown field: resend without it.
+                if msg.contains("confirm_deep_truncate") && params.as_object_mut().and_then(|p| p.remove("confirm_deep_truncate")).is_some() {
+                    self.call("prompt.submit", params.clone(), Pending::Edit { chat, params });
+                    return;
+                }
+                self.toast(format!("Couldn't edit the message: {msg}"), true);
+                self.resync(&chat);
+            }
+            Pending::Undo { chat, .. } => {
+                self.toast(format!("Couldn't rewind: {msg}"), true);
+                self.resync(&chat);
+            }
+            Pending::Branch { .. } => {
+                self.forking = false;
+                self.flash = Some(("Couldn't fork the chat".into(), msg, true));
+            }
             Pending::TitleResume { .. } | Pending::Title(_) => {
                 self.toast(format!("Couldn't rename: {msg}"), true);
                 self.refresh_list();
@@ -926,6 +1321,18 @@ impl Hermes {
                 self.cron.adding = false;
                 self.cron.add_error = Some(msg);
             }
+            Pending::SkillList => {
+                self.skills.loading = false;
+                self.skills.loaded = true;
+                self.skills.error = Some(msg);
+            }
+            Pending::SkillToggle { name, was } => {
+                self.skill_restore(&name, was);
+                self.toast(format!("Couldn't change {name}: {msg}"), true);
+            }
+            Pending::PushRegister => {
+                self.push_state = if msg.starts_with("HTTP 404") { PushState::NoPlugin } else { PushState::Failed(msg) };
+            }
             Pending::Ignore => {}
         }
     }
@@ -939,8 +1346,8 @@ impl Hermes {
         for text in queued {
             // `session.resume` replaced the transcript; keep the user's words on screen.
             let chat = self.chats.get_mut(key).unwrap();
-            if !matches!(chat.items.last(), Some(Item::User(t)) if *t == text) {
-                chat.items.push(Item::User(text.clone()));
+            if !matches!(chat.items.last(), Some(Item::User { text: t, .. }) if *t == text) {
+                chat.items.push(Item::User { text: text.clone(), row_id: None });
             }
             chat.running = true;
             self.call("prompt.submit", json!({"session_id": rt, "text": text}), Pending::Submit(key.to_owned()));
@@ -948,6 +1355,12 @@ impl Hermes {
         if sent {
             self.bump(key);
         }
+    }
+
+    /// The stored id of a listed chat, from its stored or runtime session id.
+    pub fn known_chat(&self, id: &str) -> Option<String> {
+        let stored = self.stored_for(id).unwrap_or_else(|| id.to_owned());
+        self.sessions.iter().any(|r| r.id == stored).then_some(stored)
     }
 
     /// The stored id for an event's session id.
@@ -1128,6 +1541,11 @@ impl Hermes {
         if matches!(kind, "message.start" | "message.complete") {
             self.bump(&key);
         }
+        if kind == "message.complete" {
+            // A turn may have just installed the talaria plugin (Settings' setup prompt): Hermes
+            // loads it without a restart, so try again rather than wait for the next connect.
+            self.retry_push();
+        }
     }
 
     /// The backend asks the user something: a dangerous-command approval or clarifying questions.
@@ -1223,6 +1641,18 @@ fn cron_job(j: &Value) -> CronJob {
     }
 }
 
+fn skill(j: &Value) -> Option<Skill> {
+    let name = j.get("name")?.as_str()?.to_owned();
+    Some(Skill {
+        name,
+        description: str_of(j, "description"),
+        category: str_of(j, "category"),
+        enabled: j.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        provenance: str_of(j, "provenance"),
+        usage: j.get("usage").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
 fn first_line(s: &str) -> String {
     let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     if line.chars().count() > 160 { format!("{}…", line.chars().take(160).collect::<String>()) } else { line.to_owned() }
@@ -1244,7 +1674,7 @@ fn transcript(messages: &[Value]) -> Vec<Item> {
             _ => String::new(),
         };
         match role {
-            "user" if !text.trim().is_empty() => items.push(Item::User(text)),
+            "user" if !text.trim().is_empty() => items.push(Item::User { text, row_id: m.get("row_id").and_then(Value::as_i64) }),
             "assistant" if !text.trim().is_empty() => items.push(Item::Assistant { text, streaming: false }),
             "tool" => items.push(Item::Tool {
                 id: str_of(m, "tool_call_id"),

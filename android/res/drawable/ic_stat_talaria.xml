@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status-bar icon: the app icon's girl, light face and outlined hair (assets/make_icon.py writes this file). Android draws only its alpha. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="32"
+    android:viewportHeight="32">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M11,0h10v1h-10zM9,1h3v1h-3zM20,1h3v1h-3zM7,2h3v1h-3zM22,2h3v1h-3zM6,3h2v1h-2zM12,3h8v1h-8zM24,3h2v1h-2zM5,4h2v1h-2zM10,4h2v1h-2zM20,4h2v1h-2zM25,4h2v1h-2zM4,5h2v1h-2zM8,5h2v1h-2zM22,5h2v1h-2zM26,5h2v1h-2zM4,6h1v1h-1zM7,6h1v1h-1zM24,6h1v1h-1zM27,6h1v1h-1zM3,7h2v1h-2zM6,7h1v1h-1zM25,7h1v1h-1zM27,7h2v1h-2zM3,8h1v1h-1zM28,8h1v1h-1zM3,9h1v1h-1zM28,9h1v1h-1zM3,10h1v1h-1zM28,10h1v1h-1zM3,11h1v1h-1zM28,11h1v1h-1zM3,12h1v1h-1zM8,12h1v1h-1zM10,12h3v1h-3zM14,12h4v1h-4zM19,12h3v1h-3zM23,12h1v1h-1zM28,12h1v1h-1zM3,13h1v1h-1zM8,13h16v1h-16zM28,13h1v1h-1zM3,14h1v1h-1zM8,14h2v1h-2zM14,14h4v1h-4zM22,14h2v1h-2zM28,14h1v1h-1zM3,15h1v1h-1zM8,15h2v1h-2zM12,15h6v1h-6zM20,15h4v1h-4zM28,15h1v1h-1zM3,16h1v1h-1zM8,16h2v1h-2zM12,16h6v1h-6zM20,16h4v1h-4zM28,16h1v1h-1zM3,17h1v1h-1zM8,17h16v1h-16zM28,17h1v1h-1zM3,18h1v1h-1zM9,18h14v1h-14zM28,18h1v1h-1zM3,19h1v1h-1zM9,19h14v1h-14zM28,19h1v1h-1zM3,20h1v1h-1zM10,20h4v1h-4zM16,20h6v1h-6zM28,20h1v1h-1zM3,21h1v1h-1zM11,21h10v1h-10zM28,21h1v1h-1zM3,22h1v1h-1zM13,22h6v1h-6zM28,22h1v1h-1zM2,23h2v1h-2zM14,23h4v1h-4zM28,23h2v1h-2zM2,24h1v1h-1zM10,24h12v1h-12zM29,24h1v1h-1zM2,25h1v1h-1zM8,25h3v1h-3zM13,25h6v1h-6zM21,25h3v1h-3zM29,25h1v1h-1zM2,26h1v1h-1zM6,26h20v1h-20zM29,26h1v1h-1zM2,27h7v1h-7zM13,27h6v1h-6zM27,27h3v1h-3zM4,28h3v1h-3zM14,28h4v1h-4zM29,28h2v1h-2zM3,29h2v1h-2zM15,29h2v1h-2zM30,29h2v1h-2zM2,30h2v1h-2zM31,30h1v1h-1zM2,31h1v1h-1zM31,31h1v1h-1z" />
+</vector>

@@ -1,2 +1,12 @@
 /target
 __pycache__/
+/android/build/
+/android/.gradle/
+/android/local.properties
+/android/.kotlin/
+# The Firebase project config: fetched per checkout (see README).
+/android/google-services.json
+# Signing keys never go in the repo (see README, Android).
+*.jks
+*.keystore
+keystore.properties

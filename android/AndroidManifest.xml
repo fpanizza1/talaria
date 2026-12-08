@@ -1,17 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Packaged by android/build.sh (aapt2, no Gradle). The package name must match
-     config::ANDROID_PACKAGE, which locates the app's private files directory. -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="app.talaria"
-    android:versionCode="1"
-    android:versionName="0.1.0">
-
-    <uses-sdk
-        android:minSdkVersion="26"
-        android:targetSdkVersion="35" />
+<!-- Packaged by android/build.sh through Gradle (build.gradle.kts holds the package name, which must
+     match config::ANDROID_PACKAGE, the SDK levels and the version). Firebase's own entries are merged in. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- The backend's /api/ws socket and HTTP sign-in. -->
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Notifications (asked at first launch on Android 13+): pushes from Hermes. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- usesCleartextTraffic: backends are usually plain http:// / ws:// on a LAN or tailnet. -->
     <application
@@ -21,8 +17,9 @@
         android:usesCleartextTraffic="true"
         android:hasCode="true">
         <activity
-            android:name="dev.rune.RuneActivity"
+            android:name="app.talaria.TalariaActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:windowSoftInputMode="adjustNothing"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density">
             <meta-data
@@ -33,6 +30,18 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Pushes from Hermes (hermes-plugin/talaria): replies, approvals, questions and scheduled
+             tasks, even when the app isn't running. Nothing of Talaria's runs in the background. -->
+        <service
+            android:name="app.talaria.TalariaPushService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="replies" />
         <provider
             android:name="dev.rune.RuneClipboardProvider"
             android:authorities="app.talaria.rune.clipboard"

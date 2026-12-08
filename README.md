@@ -6,6 +6,9 @@ A small, fast native client for a remote [Hermes Agent](https://github.com/NousR
 built on [Rune](https://github.com/anomalyco/rune) (GPU-rendered Rust UI, no Electron, no webview).
 Named for Hermes' winged sandals.
 
+> Talaria is an unofficial, independent client. It is not made by, affiliated with or endorsed by
+> Nous Research or the Hermes Agent project.
+
 - Side panel of your chats, most recent first, with a **Recent / By channel** switch
   (Telegram, Discord, Slack, CLI, Desktop, …; channels ordered by their latest chat, each collapsible)
 - Model picker in the composer: every model of every provider set up on the backend; a pick
@@ -14,9 +17,17 @@ Named for Hermes' winged sandals.
 - Rename (double-click, or right-click › Rename) and archive (right-click › Archive, with Undo)
 - Ordered by each chat's last message (opening a chat doesn't move it); busy / unread / needs-attention dots per chat, live list refresh (`sessions.changed`)
 - **Scheduled tasks**: list, create, run now, pause / resume, delete (two-step), live refresh (`cron.changed`)
-- System notifications when a reply finishes or Hermes needs an approval / answer while the window
-  isn't focused; clicking one opens that chat
+- **Push delivery to the phone**: a task with `deliver: talaria` (the form's default; "Deliver here"
+  switches an existing one) arrives on Android as a notification with the job's name and its reply,
+  even when the app is closed; tapping it opens that run. `talaria,telegram` delivers to both. Needs
+  the Talaria plugin on the Hermes server; Settings › Notifications has Hermes install it (see Android)
+- System notifications when a reply finishes or Hermes needs an approval / answer, while the window
+  isn't focused (Android included); clicking one opens that chat
 - Streaming replies rendered as Markdown (code highlighting), tool activity lines, Stop
+- **Edit, rewind and fork**: edit one of your messages in place (Hermes drops it and everything
+  after, then answers the new text); rewind to before a message of yours (its text returns to the
+  composer) or to the end of a reply; fork a new chat that ends at a reply. On hover next to the
+  message, or right-click (long-press on Android) for a menu that also has Copy
 - Approval cards for dangerous commands, and answers to the agent's clarifying questions
 - Auto-reconnect with backoff and a 15 s heartbeat
 
@@ -53,18 +64,52 @@ bash android/build.sh --abi x86_64       # emulator build
 bash android/build.sh --install          # also adb install + launch; logs: adb logcat -s Rune
 ```
 
-The script builds the library as `libtalaria.so`, compiles Rune's Kotlin host (`dev.rune.RuneActivity`),
-and packages and signs the APK with the standard debug key, without Gradle. It runs in Git Bash on
-Windows as well as on Linux and macOS. It needs the Android SDK (with an NDK, a platform and build-tools; found at
-`ANDROID_HOME` or Android Studio's default location), a JDK (Android Studio's bundled one is
-used), `kotlinc` (`KOTLIN_HOME`, `PATH` or `%LOCALAPPDATA%\kotlinc`), Python, and
-`rustup target add aarch64-linux-android x86_64-linux-android`.
+The script builds the library as `libtalaria.so` with cargo, then packages the APK with Gradle
+(`android/gradlew`; the project in `android/` compiles Rune's Kotlin host, Talaria's own classes in
+`android/src/app/talaria/` and Firebase Cloud Messaging). It runs in Git Bash on Windows as well as
+on Linux and macOS. It needs the Android SDK with an NDK (found at `ANDROID_HOME` or Android Studio's
+default location), a JDK 17+ (Android Studio's bundled one is used), Python,
+`rustup target add aarch64-linux-android x86_64-linux-android`, and `android/google-services.json`
+(a Firebase project's config, not in git).
+
+Signing: release builds use the key described by `~/.talaria/keystore.properties` (or the file
+`TALARIA_KEYSTORE_PROPERTIES` names): `storeFile`, `storePassword`, `keyAlias`, `keyPassword`. Keep
+that key out of the repo and backed up: Android only installs an update signed with the same key.
+Without it the build is signed with the shared debug key, fine for trying it on your own phone but
+not for an APK you hand out (anyone can sign an "update" with that key).
+
+Building your own: pushes reach only APKs built with the Firebase project the relay holds the key
+of. A fork with its own `google-services.json` deploys its own relay (`relay/README.md`) and its
+Hermes servers set `TALARIA_RELAY_URL` to it.
 
 On Android the settings live in the app's private storage, and plain `http://` backends are
 allowed (`usesCleartextTraffic`). On a narrow screen the chat list and the chat take the whole
 screen in turn: open a chat from the list, and go back with the toolbar's back button or the
-system Back gesture. Long-press a chat to rename or archive it. Not there yet: system
-notifications (`rune-notify` has no Android backend).
+system Back gesture. Long-press a chat to rename or archive it, and a message to copy, edit,
+rewind or fork it.
+
+Notifications are pushes from Hermes through Firebase Cloud Messaging, so they arrive even when
+Talaria is closed or the phone restarted, and nothing of Talaria runs in the background (no
+persistent notification, no battery exemption). The permission is asked at first launch (Android
+13+). Hermes sends them with the plugin in `hermes-plugin/talaria`:
+
+- a finished reply in a Talaria chat (`post_llm_call` hook, sessions of `TALARIA_PUSH_PLATFORMS`,
+  default `tui`), and an approval or question waiting (`on_session_prompt`); tapping opens the chat;
+- scheduled tasks with `deliver: talaria`; tapping opens the run.
+
+Server setup, nothing to configure: `hermes plugins install fpanizza1/talaria-hermes-plugin --enable`
+(the public copy of that folder), and Hermes loads it without a restart. Settings › Notifications
+has a button that writes this request into a chat for Hermes to do itself.
+
+The app registers itself with its Hermes (`POST /api/plugins/talaria/register`, behind
+Hermes' own auth): a random install id, its FCM token and an AES-256 key it made. Each push is
+sealed with that phone's key and sent through the Talaria relay (`relay/`, a Cloudflare Worker that
+holds the only Firebase credential) to that phone's token; the relay and Google see only ciphertext,
+and the app drops anything that doesn't open with its key. `TALARIA_RELAY_URL` points a Hermes at a
+relay of your own (see `relay/README.md`).
+
+`src/android.rs` takes a tapped notification from the Kotlin side over JNI (`rune-notify` has no
+Android backend).
 
 Android emulator images with the gfxstream guest Vulkan driver (API 36) crash inside that driver
 on Rune's first frame, Rune's own `android-hello` included; use a real device.
@@ -74,17 +119,19 @@ on Rune's first frame, Rune's own `android-hello` included; use a real device.
 | File | What |
 | --- | --- |
 | `src/net.rs` | One thread owning the `/api/ws` JSON-RPC socket: auth, heartbeat, reconnect |
-| `src/hermes.rs` | Sessions, transcripts and the protocol (`session.list/resume/create`, `prompt.submit`, events, approvals) |
+| `src/hermes.rs` | Sessions, transcripts and the protocol (`session.list/resume/create`, `prompt.submit`, events, approvals; edits are a truncating `prompt.submit`, rewinds `session.undo` per turn, forks `session.branch`) |
 | `src/lib.rs` | The UI (rune-kit `SplitView`, virtualised `Sidebar`, `Markdown`, `TextArea`) and `run()`; `src/main.rs` calls it on desktop |
 | `android/` | `AndroidManifest.xml` and `build.sh`, which packages the APK |
+| `hermes-plugin/talaria` | The Hermes plugin: push hooks, the `talaria` platform, and the app's registration API |
+| `relay/` | The push relay (Cloudflare Worker): forwards sealed pushes to FCM |
 | `src/demo.rs` | Headless scenes fed with fake backend frames |
-| `assets/` | The pixel-art icon (`make_icon.py` rebuilds it from the Hermes logo) |
+| `assets/` | The pixel-art icon, drawn pixel by pixel in `make_icon.py` (which rebuilds every size) |
 | `examples/probe.rs` | Drives the real client code against a live backend, no window |
 
 ## Checking it
 
 ```sh
-cargo run -- --snap target/demo.png --scene demo      # also: grouped, settings, search, rename, cron, models, idle, list, draft
+cargo run -- --snap target/demo.png --scene demo      # also: grouped, settings, search, rename, cron, models, idle, list, draft, edit, rewind, menu, fork, ask, table
 cargo run --example probe -- http://127.0.0.1:9119 <token | pw:user:pass> [--search WORD] [--write]
 ```
 
@@ -93,3 +140,8 @@ and restores it. It never sends prompts or touches scheduled tasks.
 
 Rune is pinned to one `dev` revision in `Cargo.toml`. When bumping it, update every
 `[patch.crates-io]` line to the same rev (copy the list from Rune's root `Cargo.toml`).
+
+## License
+
+[MIT](LICENSE). The Hermes plugin is also published on its own at
+[fpanizza1/talaria-hermes-plugin](https://github.com/fpanizza1/talaria-hermes-plugin).

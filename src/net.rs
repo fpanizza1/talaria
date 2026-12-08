@@ -210,6 +210,7 @@ impl Http {
             let a = agent();
             let resp = match (method, &body) {
                 ("GET", _) => with_access(a.get(&url), access).header(name, &value).call(),
+                ("PUT", Some(b)) => with_access(a.put(&url), access).header(name, &value).send_json(b),
                 (_, Some(b)) => with_access(a.post(&url), access).header(name, &value).send_json(b),
                 (_, None) => with_access(a.post(&url), access).header(name, &value).send_empty(),
             };

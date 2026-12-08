@@ -3,6 +3,8 @@
 //! A sidebar of chats (most recent first, optionally grouped by the channel they came in on) and
 //! the chat itself, talking to `hermes serve` / `hermes dashboard` over its `/api/ws` socket.
 
+#[cfg(target_os = "android")]
+mod android;
 mod config;
 mod demo;
 mod hermes;
@@ -14,14 +16,48 @@ use std::rc::Rc;
 
 use rune::{AppSpec, Cx, El, KeyEvent, PointerPress, ScrollSpec, TextEdit, Tx, col, el, memo, row, text};
 use rune_kit::shell::{PaneState, RowStatus, Sidebar, SidebarHeader, SidebarRow, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MenuItem, SegmentedControl, TextArea, TextInput, context_menu};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MenuItem, SegmentedControl, Switch, TextArea, TextInput, context_menu};
 
 use config::Config;
-use hermes::{Conn, Hermes, Item, channel_label};
+use hermes::{Chat, Conn, Hermes, Item, channel_label};
 use net::Net;
 
-/// Sidebar rows are virtualised, so every row (and channel header) shares one height.
-const ROW: f32 = 46.0;
+/// Sidebar rows are virtualised, so every row (and channel header) shares one height: taller on
+/// a phone, for a finger and the larger type.
+const ROW: f32 = if cfg!(target_os = "android") { 60.0 } else { 46.0 };
+/// The sidebar's single-line rows (New chat, Scheduled tasks, the connection footer).
+const SHORT_ROW: f32 = if cfg!(target_os = "android") { 44.0 } else { 32.0 };
+
+/// A chat's last message time for the sidebar: "Today 14:32", "Yesterday 09:05", "Dec 3 18:20",
+/// or with the year when it isn't this one.
+fn when(t: f64) -> String {
+    use chrono::{Datelike, Local, TimeZone};
+    if t <= 0.0 {
+        return String::new();
+    }
+    let Some(at) = Local.timestamp_opt(t as i64, 0).single() else { return String::new() };
+    let today = Local::now().date_naive();
+    let day = at.date_naive();
+    let time = at.format("%H:%M");
+    if day == today {
+        format!("Today {time}")
+    } else if today.pred_opt() == Some(day) {
+        format!("Yesterday {time}")
+    } else if day.year() == today.year() {
+        format!("{} {time}", at.format("%b %-d"))
+    } else {
+        format!("{} {time}", at.format("%b %-d, %Y"))
+    }
+}
+
+/// What a tapped notification opens.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+enum PendingOpen {
+    /// A chat, by stored or runtime session id.
+    Chat(String),
+    /// The latest run of a scheduled task, by name.
+    Cron(String),
+}
 
 pub(crate) struct State {
     h: Hermes,
@@ -44,6 +80,14 @@ pub(crate) struct State {
     renaming: Option<String>,
     rename: TextEdit,
     cron_form: CronForm,
+    /// The Skills page's search field.
+    skill_filter: TextEdit,
+    skill_group: SkillGroup,
+    skill_status: SkillStatus,
+    /// Skill groups folded shut, by title.
+    skill_collapsed: HashSet<String>,
+    /// A tapped notification: open it once a newer listing (past this `list_seq`) arrives.
+    pending_open: Option<(PendingOpen, u64)>,
     /// The scheduled task whose Delete asks to be pressed again.
     confirm_delete: Option<String>,
     /// Narrow windows (phones) show the chat list or a page full screen, not side by side:
@@ -51,7 +95,34 @@ pub(crate) struct State {
     pub(crate) list_open: bool,
     /// Whether the last frame was laid out narrow, for `on_key` (which has no window size).
     narrow: std::cell::Cell<bool>,
+    /// The message a right-click (long-press on a phone) menu is open for: chat, item, where.
+    msg_menu: Option<(String, usize, PointerPress)>,
+    /// The message under the pointer, whose actions show: chat, item.
+    hover_msg: Option<(String, usize)>,
+    /// Runs of tool calls shown expanded (collapsed to one line otherwise): chat/first item.
+    open_tools: HashSet<String>,
+    /// The user message being edited in place: chat, item.
+    editing: Option<(String, usize)>,
+    edit: TextEdit,
+    /// The popup over the chat (see [`Popup`]), and how many have been shown: a timer closes
+    /// the one it was started for, not a newer one.
+    popup: Option<Popup>,
+    popups: u64,
+    /// A popup just appeared: its number, for `run` to start its timer.
+    popup_timer: Option<u64>,
 }
+
+/// A short-lived note floating over the chat, where it shows on a phone too (the sidebar's
+/// banner is off screen there): a fork's outcome.
+struct Popup {
+    id: u64,
+    title: String,
+    detail: String,
+    error: bool,
+}
+
+/// How long a popup stays.
+const POPUP_SECS: u64 = 3;
 
 /// Below this window width the sidebar and the page take turns on screen.
 const NARROW: f32 = 720.0;
@@ -61,6 +132,7 @@ pub(crate) enum Page {
     Chat,
     Settings,
     Cron,
+    Skills,
 }
 
 #[derive(Default)]
@@ -142,14 +214,28 @@ impl State {
     }
 
     fn open(&mut self, id: Option<String>) {
+        self.editing = None;
+        self.hover_msg = None;
+        // On a phone, opening a chat is for reading it: the keyboard stays down until the
+        // composer is tapped. A new chat is for typing.
+        let read_first = cfg!(target_os = "android") && id.is_some();
         self.h.select(id);
         self.page = Page::Chat;
         self.list_open = false;
-        self.composer.focused = true;
+        self.composer.focused = !read_first;
     }
 
-    fn on_inbound(&mut self, ev: net::Inbound) -> bool {
+    pub(crate) fn on_inbound(&mut self, ev: net::Inbound) -> bool {
         let changed = self.h.on_inbound(ev);
+        if let Some((title, detail, error)) = self.h.flash.take() {
+            self.popups += 1;
+            self.popup = Some(Popup { id: self.popups, title, detail, error });
+            self.popup_timer = Some(self.popups);
+        }
+        if let Some(id) = self.h.open_request.take() {
+            // A fork exists: show it.
+            self.open(Some(id));
+        }
         self.post_notices();
         if self.h.cron.added != self.cron_form.seen {
             // A task was created: close and clear the form.
@@ -161,20 +247,51 @@ impl State {
     /// System notifications for what needs the user, or finished, while they're elsewhere:
     /// only when the window isn't focused. A click opens that chat.
     fn post_notices(&mut self) {
+        if let Some((what, seq)) = self.pending_open.take() {
+            if self.h.list_seq > seq {
+                match what {
+                    PendingOpen::Chat(id) => self.show_chat(&id),
+                    PendingOpen::Cron(job) => self.show_cron_run(&job),
+                }
+            } else {
+                self.pending_open = Some((what, seq));
+            }
+        }
         if self.h.notices.is_empty() {
             return;
         }
         let notices = std::mem::take(&mut self.h.notices);
-        if rune_notify::app_focused() {
+        // On Android the Kotlin side knows whether the app is on screen, and drops them there.
+        if !cfg!(target_os = "android") && rune_notify::app_focused() {
             return;
         }
         for (chat, title, body) in notices {
             let title = if title.is_empty() { self.h.row(&chat).map(|r| r.display_title().to_owned()).unwrap_or_else(|| "Hermes".into()) } else { title };
-            let n = rune_notify::Notification::new(format!("hermes-{chat}"), title).body(body).info("chat", chat);
-            // Posting can wait on the system (D-Bus on Linux): keep it off the UI thread.
-            std::thread::spawn(move || {
-                rune_notify::post(&n);
-            });
+            post_notice(chat, title, body);
+        }
+    }
+
+    /// A notification was tapped: open what it names after the next listing (it may be newer than
+    /// the list on screen, or the app just started).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn open_pushed(&mut self, what: PendingOpen) {
+        self.pending_open = Some((what, self.h.list_seq));
+        self.h.refresh_list();
+    }
+
+    /// Opens chat `id` (a stored or a runtime session id) if the list has it.
+    fn show_chat(&mut self, id: &str) {
+        if let Some(stored) = self.h.known_chat(id) {
+            self.open(Some(stored));
+        }
+    }
+
+    /// Opens the newest run of `job` (a `cron` chat titled after it), else the scheduled tasks.
+    fn show_cron_run(&mut self, job: &str) {
+        let run = self.h.sessions.iter().find(|r| r.source == "cron" && r.display_title().starts_with(job)).map(|r| r.id.clone());
+        match run {
+            Some(id) => self.open(Some(id)),
+            None => self.open_cron(),
         }
     }
 
@@ -187,10 +304,67 @@ impl State {
         self.menu = None;
     }
 
+    /// Opens user message `i` for editing in place.
+    fn start_edit(&mut self, chat: &str, i: usize) {
+        let Some(Item::User { text, .. }) = self.h.chats.get(chat).and_then(|c| c.items.get(i)) else { return };
+        self.edit = TextEdit::new(text.clone());
+        self.edit.focused = true;
+        self.editing = Some((chat.to_owned(), i));
+        self.msg_menu = None;
+    }
+
+    /// Sends the edited message: the backend drops the original and everything after it.
+    fn save_edit(&mut self) {
+        let Some((chat, i)) = self.editing.take() else { return };
+        let text = std::mem::take(&mut self.edit.text);
+        self.edit = TextEdit::new("");
+        self.h.edit(&chat, i, &text);
+        self.composer.focused = true;
+    }
+
+    /// Rewinds to message `i`: to before it for a user message (whose text goes back in the
+    /// composer, unless a draft is there), to after it for a reply.
+    fn rewind_to(&mut self, chat: &str, i: usize) {
+        self.msg_menu = None;
+        let Some(c) = self.h.chats.get(chat) else { return };
+        let (keep_turns, refill) = match c.items.get(i) {
+            Some(Item::User { text, .. }) => (c.turns_through(i) - 1, Some(text.clone())),
+            Some(_) => (c.turns_through(i), None),
+            None => return,
+        };
+        if c.turns() <= keep_turns {
+            return;
+        }
+        if !self.h.can_rewrite(chat) {
+            return self.h.toast("Wait for the reply to finish, then rewind", true);
+        }
+        self.editing = None;
+        self.h.rewind(chat, keep_turns);
+        if let Some(t) = refill.filter(|_| self.composer.text.trim().is_empty()) {
+            self.composer = TextEdit::new(t);
+        }
+        self.composer.focused = true;
+    }
+
+    /// Forks the chat into a new one that ends with message `i`'s exchange.
+    fn fork_at(&mut self, chat: &str, i: usize) {
+        self.msg_menu = None;
+        let Some(keep) = self.h.chats.get(chat).map(|c| c.turns_through(i)) else { return };
+        if self.h.can_fork(chat) {
+            self.h.fork(chat, keep);
+        }
+    }
+
     fn open_cron(&mut self) {
         self.page = Page::Cron;
         self.list_open = false;
         self.h.cron_refresh();
+    }
+
+    pub(crate) fn open_skills(&mut self) {
+        self.page = Page::Skills;
+        self.list_open = false;
+        self.h.skills_refresh();
     }
 }
 
@@ -328,7 +502,10 @@ fn entry_row(s: &State, e: &Entry, k: &Kit) -> El {
                 .selected(s.h.selected.as_deref() == Some(hit.id.as_str()) && s.page == Page::Chat)
                 .on_select(move |s: &mut State, _| s.open(Some(id.clone())))
                 .build(k)
-                .on_secondary_press(move |s: &mut State, p, _| s.menu = Some((menu_id.clone(), p)))
+                .on_secondary_press(move |s: &mut State, p, _| {
+                    s.msg_menu = None;
+                    s.menu = Some((menu_id.clone(), p));
+                })
         }
         Entry::Chat(i) => {
             let r = &s.h.sessions[*i];
@@ -336,7 +513,7 @@ fn entry_row(s: &State, e: &Entry, k: &Kit) -> El {
             let subtitle = if s.cfg.group_by_channel {
                 if r.title.trim().is_empty() { String::new() } else { r.preview.clone() }
             } else {
-                channel_label(&r.source)
+                when(s.h.last_activity(r))
             };
             let (id, rename_id, menu_id) = (r.id.clone(), r.id.clone(), r.id.clone());
             let mut row = SidebarRow::new(r.display_title().to_owned())
@@ -367,7 +544,10 @@ fn entry_row(s: &State, e: &Entry, k: &Kit) -> El {
                     row = row.status(RowStatus::Unread);
                 }
             }
-            row.build(k).on_secondary_press(move |s: &mut State, p, _| s.menu = Some((menu_id.clone(), p)))
+            row.build(k).on_secondary_press(move |s: &mut State, p, _| {
+                    s.msg_menu = None;
+                    s.menu = Some((menu_id.clone(), p));
+                })
         }
     }
 }
@@ -378,18 +558,25 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .icon(&rune_kit::glyphs::PLUS)
         // (No keyboard shortcut to show on a phone.)
         .detail(if cfg!(target_os = "android") { "" } else { "Ctrl+N" })
-        .height(32.0)
+        .height(SHORT_ROW)
         .selected(s.h.selected.is_none() && s.page == Page::Chat)
         .on_select(|s: &mut State, _| s.open(None))
         .build(k)
         .key("new-chat");
     let scheduled = SidebarRow::new("Scheduled tasks")
         .icon(&CLOCK)
-        .height(32.0)
+        .height(SHORT_ROW)
         .selected(s.page == Page::Cron)
         .on_select(|s: &mut State, _| s.open_cron())
         .build(k)
         .key("scheduled");
+    let skills = SidebarRow::new("Skills")
+        .icon(&SPARK)
+        .height(SHORT_ROW)
+        .selected(s.page == Page::Skills)
+        .on_select(|s: &mut State, _| s.open_skills())
+        .build(k)
+        .key("skills");
     let filter = TextInput::new(&s.filter)
         .placeholder("Search chats")
         .width(None)
@@ -421,12 +608,13 @@ fn sidebar(s: &State, k: &Kit) -> El {
     };
     let footer = SidebarRow::new(status)
         .avatar(el().size(8.0, 8.0).radius(4.0).fill(dot))
-        .height(32.0)
+        .height(SHORT_ROW)
         .selected(s.page == Page::Settings)
         .on_select(|s: &mut State, _| {
             s.form = Form::from(&s.cfg);
             s.page = Page::Settings;
             s.list_open = false;
+            s.h.retry_push();
         })
         .build(k)
         .key("connection");
@@ -437,6 +625,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .header_gap(6.0)
         .header(new_chat)
         .header(scheduled)
+        .header(skills)
         .header(filter)
         .header(group)
         .row_height(ROW);
@@ -468,6 +657,12 @@ static CLOCK: rune::Icon = rune::Icon {
     name: "hermes-clock",
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 5V8L10 9.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
+};
+
+static SPARK: rune::Icon = rune::Icon {
+    name: "hermes-spark",
+    view: 16.0,
+    body: r#"<path d="M8 2.5L9.3 6.7L13.5 8L9.3 9.3L8 13.5L6.7 9.3L2.5 8L6.7 6.7Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
 };
 
 fn toast(t: &hermes::Toast, k: &Kit) -> El {
@@ -502,25 +697,29 @@ fn host_of(url: &str) -> String {
 
 // ------------------------------------------------------------------------------------ chat
 
-fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool) -> El {
+/// `select`: whether its text can be selected. Not on a phone, where a long press on selectable
+/// text starts Android's own text selection instead of opening the message's menu (whose Copy
+/// stands in for it).
+fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool, select: bool) -> El {
     let c = &k.c;
     match item {
-        Item::User(t) => memo(format!("u/{chat_key}/{i}"), (t.len(), dark), || {
-            row().w_full().justify_end().child(
-                col()
-                    .max_w(560.0)
-                    .shrink()
-                    .px(14.0)
-                    .py(10.0)
-                    .radius(14.0)
-                    .fill(c.layer_02)
-                    .child(text(t.clone()).font(k.ty.body).color(c.text_base).wrap().wrap_anywhere().selectable(true)),
-            )
+        // (The bubble alone: `message` lays it out at the right, with its actions.)
+        Item::User { text: t, .. } => memo(format!("u/{chat_key}/{i}"), (t.len(), dark, select), || {
+            col()
+                .max_w(560.0)
+                .shrink()
+                .px(14.0)
+                .py(10.0)
+                .radius(14.0)
+                .fill(c.layer_02)
+                .child(text(t.clone()).font(k.ty.body).color(c.text_base).wrap().wrap_anywhere().selectable(select))
         }),
-        Item::Assistant { text: t, streaming: false } => memo(format!("a/{chat_key}/{i}"), (t.len(), dark), || {
-            col().w_full().child(Markdown::new(t.clone()).selectable(true).wrap_anywhere(true).build(k))
+        // Tables keep their columns and scroll sideways when wider than the pane (a phone's
+        // above all); code still wraps.
+        Item::Assistant { text: t, streaming: false } => memo(format!("a/{chat_key}/{i}"), (t.len(), dark, select), || {
+            col().w_full().child(Markdown::new(t.clone()).selectable(select).wrap_anywhere(true).scroll_wide(true).wrap_code(true).build(k))
         }),
-        Item::Assistant { text: t, streaming: true } => col().w_full().child(Markdown::new(t.clone()).streaming(true).wrap_anywhere(true).build(k)),
+        Item::Assistant { text: t, streaming: true } => col().w_full().child(Markdown::new(t.clone()).streaming(true).wrap_anywhere(true).scroll_wide(true).wrap_code(true).build(k)),
         Item::Tool { name, context, summary, done, .. } => {
             let mark = if *done { el().size(6.0, 6.0).radius(3.0).fill(c.text_faint) } else { rune_kit::Spinner::new().build(k) };
             let mut line = row()
@@ -528,14 +727,15 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(row().size(14.0, 14.0).center().child(mark))
-                .child(text(name.clone()).font(k.ty.mono).color(c.text_muted));
+                .child(text(name.clone()).font(k.ty.mono).color(c.text_muted).truncate());
             let detail = if !summary.is_empty() { summary } else { context };
             if !detail.is_empty() {
-                line = line.child(text(detail.clone()).font(k.ty.small).color(c.text_faint).truncate());
+                // The detail gives way first, so the name stays readable.
+                line = line.child(text(detail.clone()).font(k.ty.small).color(c.text_faint).truncate().shrink_by(1000.0));
             }
             line
         }
-        Item::Notice(t) => row().w_full().center().child(text(t.clone()).font(k.ty.small).color(c.text_faint)),
+        Item::Notice(t) => row().w_full().center().child(text(t.clone()).font(k.ty.small).color(c.text_faint).wrap().wrap_anywhere()),
         Item::Error(t) => col()
             .w_full()
             .px(12.0)
@@ -547,12 +747,12 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool) -> El {
         Item::Approval(a) => {
             let mut card = card(k).child(text("Approval needed").font(k.ty.ui_medium).color(c.text_base));
             if !a.description.is_empty() {
-                card = card.child(text(a.description.clone()).font(k.ty.ui).color(c.text_muted).wrap());
+                card = card.child(text(a.description.clone()).font(k.ty.ui).color(c.text_muted).wrap().wrap_anywhere());
             }
             if !a.command.is_empty() {
                 card = card.child(
                     col().w_full().px(10.0).py(8.0).radius(6.0).fill(c.layer_02).child(
-                        text(a.command.clone()).font(k.ty.mono).color(c.text_base).wrap().selectable(true),
+                        text(a.command.clone()).font(k.ty.mono).color(c.text_base).wrap().wrap_anywhere().selectable(true),
                     ),
                 );
             }
@@ -576,34 +776,33 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool) -> El {
         Item::Clarify(q) => {
             let mut card = card(k).child(text("Hermes has a question").font(k.ty.ui_medium).color(c.text_base));
             for (qi, question) in q.questions.iter().enumerate() {
-                card = card.child(text(question.text.clone()).font(k.ty.ui).color(c.text_base).wrap());
+                card = card.child(text(question.text.clone()).font(k.ty.ui).color(c.text_base).wrap().wrap_anywhere());
                 if q.outcome.is_some() {
                     if !question.answer.text.is_empty() {
-                        card = card.child(text(question.answer.text.clone()).font(k.ty.ui).color(c.text_muted).wrap());
+                        card = card.child(text(question.answer.text.clone()).font(k.ty.ui).color(c.text_muted).wrap().wrap_anywhere());
                     }
                     continue;
                 }
+                // The choices one per line, the whole width, their text wrapping: they can be
+                // whole sentences, which a row of buttons pushes off a phone's screen.
                 if !question.choices.is_empty() {
                     let key = chat_key.to_owned();
-                    card = card.child(question.choices.iter().fold(row().gap(6.0).flex_wrap(), |r, choice| {
+                    card = card.child(question.choices.iter().fold(col().w_full().gap(6.0), |list, choice| {
                         let (key, choice2) = (key.clone(), choice.clone());
-                        r.child(
-                            Button::new(choice.clone())
-                                .variant(if question.answer.text == *choice { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-                                .control_size(ControlSize::Small)
-                                .on_press(move |s: &mut State| {
-                                    if let Some(qn) = clarify_question(s, &key, i, qi) {
-                                        *qn = TextEdit::new(choice2.clone());
-                                    }
-                                })
-                                .build(k),
-                        )
+                        list.child(choice_row(choice, question.answer.text == *choice, k).on_press(move |s: &mut State| {
+                            if let Some(qn) = clarify_question(s, &key, i, qi) {
+                                *qn = TextEdit::new(choice2.clone());
+                            }
+                        }))
                     }));
                 }
                 let key = chat_key.to_owned();
                 card = card.child(
-                    TextInput::new(&question.answer)
-                        .placeholder("Your answer")
+                    TextArea::new(&question.answer)
+                        .placeholder(if question.choices.is_empty() { "Your answer" } else { "Or your own answer" })
+                        .auto_grow(1, 6)
+                        .wrap_anywhere()
+                        .width(None)
                         .on_edit(move |s: &mut State| {
                             // The item can't disappear while its field is on screen.
                             clarify_question(s, &key, i, qi).expect("clarify field")
@@ -619,6 +818,7 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool) -> El {
                     card.child(
                         row()
                             .gap(8.0)
+                            .flex_wrap()
                             .child(Button::new("Send answers").variant(ButtonVariant::Contrast).on_press(move |s: &mut State| s.h.answer_clarify(&k1, i, false)).build(k))
                             .child(Button::new("Skip").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| s.h.answer_clarify(&k2, i, true)).build(k)),
                     )
@@ -629,11 +829,209 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool) -> El {
     .key(format!("item/{chat_key}/{i}"))
 }
 
+/// Where a chat's messages can be acted on: the replies that end an exchange (the last reply
+/// before the next message of the user's), and the last of them.
+struct Ends {
+    ends: HashSet<usize>,
+    last: Option<usize>,
+}
+
+fn exchange_ends(chat: &Chat) -> Ends {
+    let mut ends = HashSet::new();
+    let mut pending = None;
+    for (i, item) in chat.items.iter().enumerate() {
+        match item {
+            Item::User { .. } => ends.extend(pending.take()),
+            Item::Assistant { streaming: false, .. } => pending = Some(i),
+            _ => {}
+        }
+    }
+    // The running exchange's reply isn't finished yet.
+    let last = if chat.running { None } else { pending };
+    ends.extend(last);
+    Ends { ends, last }
+}
+
+/// One message with what can be done to it: user messages (edit, rewind) show their actions to
+/// the left of the bubble, replies that end an exchange (copy, fork, rewind) below them. On a
+/// desktop they show under the pointer (the last reply's always); on a phone, the last reply's
+/// only, and a long press opens the same actions as a menu (as a right-click does).
+fn message(s: &State, key: &str, chat: &Chat, i: usize, ends: &Ends, k: &Kit, dark: bool, touch: bool) -> El {
+    let item = &chat.items[i];
+    let hovered = !touch && s.hover_msg.as_ref().is_some_and(|(c, j)| c == key && *j == i);
+    let rewrite = s.h.can_rewrite(key);
+    let wrapper = match item {
+        Item::User { .. } if s.editing.as_ref().is_some_and(|(c, j)| c == key && *j == i) => return edit_card(s, k).key(format!("msg/{key}/{i}")),
+        Item::User { .. } => {
+            let mut line = row().w_full().justify_end().gap(6.0);
+            if hovered && rewrite {
+                let (k1, k2) = (key.to_owned(), key.to_owned());
+                line = line.child(
+                    row()
+                        .gap(2.0)
+                        .pt(6.0)
+                        .child(action(&PENCIL, "Edit", "Edit this message").on_press(move |s: &mut State| s.start_edit(&k1, i)).build(k))
+                        .child(action(&REWIND, "Rewind", "Rewind to before this message").on_press(move |s: &mut State| s.rewind_to(&k2, i)).build(k)),
+                );
+            }
+            line.child(item_view(key, i, item, k, dark, !touch))
+        }
+        Item::Assistant { streaming: false, text: t } if ends.ends.contains(&i) => {
+            let show = hovered || ends.last == Some(i);
+            let mut bar = row().h(26.0).gap(2.0).center_y();
+            if show {
+                let t = t.clone();
+                bar = bar.child(action(&rune_kit::glyphs::COPY, "Copy", "Copy this reply").on_press_tx(move |_: &mut State, tx| tx.copy(t.clone())).build(k));
+                if s.h.can_fork(key) {
+                    let k1 = key.to_owned();
+                    bar = bar.child(action(&FORK, "Fork", "Fork: a new chat with everything up to here").on_press(move |s: &mut State| s.fork_at(&k1, i)).build(k));
+                }
+                if rewrite && chat.turns_through(i) < chat.turns() {
+                    let k2 = key.to_owned();
+                    bar = bar.child(action(&REWIND, "Rewind", "Rewind to here: remove everything after this reply").on_press(move |s: &mut State| s.rewind_to(&k2, i)).build(k));
+                }
+            }
+            // On a phone only the last reply keeps the room (the others' actions are a long press away).
+            let room = !touch || ends.last == Some(i);
+            let reply = col().w_full().gap(2.0).child(item_view(key, i, item, k, dark, !touch));
+            if room { reply.child(bar) } else { reply }
+        }
+        Item::Assistant { streaming: false, .. } => col().w_full().child(item_view(key, i, item, k, dark, !touch)),
+        _ => return item_view(key, i, item, k, dark, !touch),
+    };
+    let (k1, k2) = (key.to_owned(), key.to_owned());
+    let mut wrapper = wrapper.key(format!("msg/{key}/{i}")).on_secondary_press(move |s: &mut State, p, _| {
+        s.menu = None;
+        s.msg_menu = Some((k1.clone(), i, p));
+    });
+    if !touch {
+        wrapper = wrapper.on_hover_change(move |s: &mut State, inside, _| {
+            if inside {
+                s.hover_msg = Some((k2.clone(), i));
+            } else if s.hover_msg.as_ref().is_some_and(|(c, j)| *c == k2 && *j == i) {
+                s.hover_msg = None;
+            }
+        });
+    }
+    wrapper
+}
+
+fn action(icon: &'static rune::Icon, label: &str, help: &str) -> IconButton {
+    IconButton::new(icon).variant(IconButtonVariant::Ghost).control_size(ControlSize::Small).label(label).help(help)
+}
+
+/// A user message being edited: in place of its bubble, a box with Cancel and Send.
+fn edit_card(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let key = s.h.selected.clone().unwrap_or_default();
+    let ready = !s.edit.text.trim().is_empty() && s.h.can_rewrite(&key);
+    let area = TextArea::new(&s.edit)
+        .placeholder("Message")
+        .plain()
+        .auto_grow(1, 12)
+        .wrap_anywhere()
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.edit)
+        .on_submit(|s: &mut State, _| s.save_edit())
+        .on_key(|s: &mut State, ev, _| {
+            if ev.key == rune::Key::Escape && ev.mods == rune::Mods::default() {
+                s.editing = None;
+                return true;
+            }
+            false
+        })
+        .build(k)
+        .key("edit-area");
+    let send = Button::new("Send").variant(ButtonVariant::Contrast).control_size(ControlSize::Small);
+    let send = if ready { send.on_press(|s: &mut State| s.save_edit()) } else { send };
+    let card = col()
+        .w_full()
+        .max_w(560.0)
+        .gap(8.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(14.0)
+        .fill(c.layer_01)
+        .border(1.0, c.text_faint)
+        .child(area)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .justify_end()
+                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut State| s.editing = None).build(k))
+                .child(send.build(k)),
+        );
+    col().w_full().items_end().child(card)
+}
+
 fn clarify_question<'a>(s: &'a mut State, chat: &str, item: usize, q: usize) -> Option<&'a mut TextEdit> {
     match s.h.chats.get_mut(chat)?.items.get_mut(item)? {
         Item::Clarify(c) => c.questions.get_mut(q).map(|q| &mut q.answer),
         _ => None,
     }
+}
+
+/// One of a question's choices: a radio mark and its text, wrapping, across the card.
+fn choice_row(choice: &str, picked: bool, k: &Kit) -> El {
+    let c = &k.c;
+    let mark = el().size(14.0, 14.0).radius(7.0).border(1.0, if picked { c.text_base } else { c.text_faint });
+    let mark = if picked { mark.center().child(el().size(6.0, 6.0).radius(3.0).fill(c.text_base)) } else { mark };
+    row()
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(if picked { c.layer_02 } else { c.layer_01 })
+        .border(1.0, if picked { c.text_faint } else { c.border_base })
+        .hover_fill(c.layer_02)
+        .cursor(rune::Cursor::Pointer)
+        .child(row().h(20.0).center_y().child(mark))
+        .child(col().grow(1.0).min_w(0.0).child(text(choice.to_owned()).font(k.ty.ui).color(c.text_base).wrap().wrap_anywhere()))
+}
+
+/// A run of tool calls as one line: how many, and the latest (a spinner while any runs). A
+/// press opens it to every call's own line.
+fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &Kit, dark: bool, touch: bool) -> El {
+    let c = &k.c;
+    let id = format!("{key}/{start}");
+    let open = s.open_tools.contains(&id);
+    let tools = &chat.items[start..end];
+    let running = tools.iter().any(|t| matches!(t, Item::Tool { done: false, .. }));
+    let mark = if running { rune_kit::Spinner::new().build(k) } else { el().size(6.0, 6.0).radius(3.0).fill(c.text_faint) };
+    let latest = match tools.last() {
+        Some(Item::Tool { name, context, summary, .. }) => {
+            let detail = if !summary.is_empty() { summary } else { context };
+            if detail.is_empty() { name.clone() } else { format!("{name} · {detail}") }
+        }
+        _ => String::new(),
+    };
+    let toggle = id.clone();
+    let header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .hover_fill(c.hover)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State| {
+            if !s.open_tools.remove(&toggle) {
+                s.open_tools.insert(toggle.clone());
+            }
+        })
+        .child(row().size(14.0, 14.0).center().child(mark))
+        .child(text(format!("{} tool calls", tools.len())).font(k.ty.small_medium).color(c.text_muted))
+        .child(text(latest).font(k.ty.small).color(c.text_faint).truncate())
+        .child(el().grow(1.0))
+        .child(rune::icon(if open { &CHEVRON_DOWN } else { &rune_kit::glyphs::CHEVRON_RIGHT }, 12.0).color(c.text_faint));
+    let mut group = col().w_full().gap(10.0).key(format!("tools/{id}")).child(header);
+    if open {
+        group = group.child((start..end).fold(col().w_full().gap(10.0).pl(8.0), |list, j| list.child(item_view(key, j, &chat.items[j], k, dark, !touch))));
+    }
+    group
 }
 
 fn choice_label(choice: &str) -> String {
@@ -650,7 +1048,7 @@ fn card(k: &Kit) -> El {
     col().w_full().gap(10.0).padding(14.0).radius(10.0).fill(k.c.layer_01).border(1.0, k.c.border_base)
 }
 
-fn chat_pane(s: &State, k: &Kit, dark: bool, layer: &mut Vec<El>) -> El {
+fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let key = s.h.selected.clone().unwrap_or_default();
     let chat = s.h.current();
@@ -662,19 +1060,40 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, layer: &mut Vec<El>) -> El {
         Some(chat) if chat.loading && chat.items.is_empty() => {
             body = body.child(row().w_full().center().py(40.0).child(rune_kit::Spinner::new().build(k)));
         }
-        Some(chat) if !chat.items.is_empty() => {
-            for (i, item) in chat.items.iter().enumerate() {
-                body = body.child(item_view(&key, i, item, k, dark));
+        Some(chat) if !chat.items.is_empty() || chat.rewinding => {
+            let ends = exchange_ends(chat);
+            // Two or more tool calls in a row fold into one line.
+            let mut i = 0;
+            while i < chat.items.len() {
+                let end = (i..chat.items.len()).find(|&j| !matches!(chat.items[j], Item::Tool { .. })).unwrap_or(chat.items.len());
+                if end - i >= 2 {
+                    body = body.child(tool_group(s, &key, chat, i, end, k, dark, touch));
+                    i = end;
+                } else {
+                    body = body.child(message(s, &key, chat, i, &ends, k, dark, touch));
+                    i += 1;
+                }
+            }
+            if chat.rewinding {
+                body = body.child(
+                    row()
+                        .key("rewinding")
+                        .gap(8.0)
+                        .center_y()
+                        .child(rune_kit::Spinner::new().build(k))
+                        .child(text("Rewinding…").font(k.ty.small).color(c.text_faint)),
+                );
             }
             if chat.running {
                 let label = chat.activity.clone().unwrap_or_else(|| "Working…".into());
                 body = body.child(
                     row()
                         .key("activity")
+                        .w_full()
                         .gap(8.0)
                         .center_y()
                         .child(rune_kit::Spinner::new().build(k))
-                        .child(text(label).font(k.ty.small).color(c.text_faint)),
+                        .child(text(label).font(k.ty.small).color(c.text_faint).truncate()),
                 );
             }
         }
@@ -799,6 +1218,26 @@ static STOP: rune::Icon = rune::Icon {
     name: "talaria-stop",
     view: 16.0,
     body: r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor"/>"#,
+};
+
+static PENCIL: rune::Icon = rune::Icon {
+    name: "talaria-pencil",
+    view: 16.0,
+    body: r#"<path d="M10.5 3.5L12.5 5.5M3.5 12.5L4 10L10.75 3.25A1.06 1.06 0 0 1 12.25 3.25L12.75 3.75A1.06 1.06 0 0 1 12.75 5.25L6 12L3.5 12.5Z" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// A counter-clockwise arrow: back to an earlier point.
+static REWIND: rune::Icon = rune::Icon {
+    name: "talaria-rewind",
+    view: 16.0,
+    body: r#"<path d="M3.5 4V7H6.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M3.75 7A4.5 4.5 0 1 1 4.6 10.75" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// A branch splitting off a line.
+static FORK: rune::Icon = rune::Icon {
+    name: "talaria-fork",
+    view: 16.0,
+    body: r#"<circle cx="5" cy="3.75" r="1.5" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="5" cy="12.25" r="1.5" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="11" cy="5.5" r="1.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M5 5.25V10.75M11 7C11 9 9.5 9.75 5.6 10.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
 };
 
 static CHEVRON_DOWN: rune::Icon = rune::Icon {
@@ -926,7 +1365,8 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
         when.push(format!("last {}", short_time(&job.last_run)));
     }
     if !job.deliver.is_empty() {
-        when.push(format!("to {}", job.deliver));
+        let to: Vec<&str> = job.deliver.split(',').map(|d| if d.trim().eq_ignore_ascii_case(hermes::DELIVER_HERE) { "Talaria" } else { d.trim() }).collect();
+        when.push(format!("to {}", to.join(", ")));
     }
     card = card.child(text(when.join("  ·  ")).font(k.ty.small).color(c.text_muted).wrap());
     if !job.prompt.is_empty() {
@@ -935,8 +1375,9 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
     if !job.last_error.is_empty() {
         card = card.child(text(job.last_error.clone()).font(k.ty.small).color(c.danger.fg).wrap().max_lines(3).selectable(true));
     }
-    let (id1, id2, id3) = (job.id.clone(), job.id.clone(), job.id.clone());
+    let (id1, id2, id3, id4) = (job.id.clone(), job.id.clone(), job.id.clone(), job.id.clone());
     let enabled = job.enabled;
+    let delivers_here = job.deliver.split(',').any(|d| d.trim().eq_ignore_ascii_case(hermes::DELIVER_HERE));
     let confirming = s.confirm_delete.as_deref() == Some(job.id.as_str());
     let mut actions = row().gap(6.0).pt(4.0).center_y().child(
         Button::new("Run now")
@@ -953,7 +1394,18 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut State| s.h.cron_act(if enabled { "pause" } else { "resume" }, &id2))
                 .build(k),
-        )
+        );
+    if !delivers_here {
+        actions = actions.child(
+            Button::new("Deliver here")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Send its results to Talaria as a notification, instead")
+                .on_press(move |s: &mut State| s.h.cron_deliver_here(&id4))
+                .build(k),
+        );
+    }
+    actions = actions
         .child(
             Button::new(if confirming { "Delete for good?" } else { "Delete" })
                 .variant(if confirming { ButtonVariant::Danger } else { ButtonVariant::GhostMuted })
@@ -975,6 +1427,238 @@ fn cron_card(s: &State, job: &hermes::CronJob, runs: &[&hermes::SessionRow], k: 
         card = card.child(text("Runs").font(k.ty.small_medium).color(c.text_muted).pt(4.0)).child(run_list(s, &job.id, runs, true, k));
     }
     card.child(actions)
+}
+
+// ------------------------------------------------------------------------------------ skills
+
+/// How the Skills page groups its cards.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub(crate) enum SkillGroup {
+    #[default]
+    Category,
+    Source,
+    None,
+}
+
+/// Which skills the Skills page shows.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub(crate) enum SkillStatus {
+    #[default]
+    All,
+    On,
+    Off,
+}
+
+/// Where a skill came from, as a group title.
+fn skill_source(x: &hermes::Skill) -> &'static str {
+    match x.provenance.as_str() {
+        "hub" => "From the Skills Hub",
+        "external" => "External",
+        "agent" => "Made by Hermes",
+        _ => "Bundled with Hermes",
+    }
+}
+
+/// `software-development` → `Software development`.
+fn skill_category(cat: &str) -> String {
+    if cat.trim().is_empty() {
+        return "Other".into();
+    }
+    let mut t = cat.replace(['-', '_'], " ");
+    if let Some(first) = t.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    t
+}
+
+/// How well a skill matches the search (`None`: not at all). Every word must match somewhere;
+/// a word in the name counts most, then the category, then the description.
+fn skill_score(x: &hermes::Skill, words: &[String]) -> Option<u32> {
+    let (name, cat, desc) = (x.name.to_lowercase(), x.category.to_lowercase(), x.description.to_lowercase());
+    let mut score = 0;
+    for w in words {
+        score += if name.starts_with(w.as_str()) {
+            8
+        } else if name.contains(w.as_str()) {
+            6
+        } else if cat.contains(w.as_str()) {
+            3
+        } else if desc.contains(w.as_str()) {
+            1
+        } else {
+            return None;
+        };
+    }
+    Some(score)
+}
+
+fn skills_page(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let sk = &s.h.skills;
+    let side = if s.narrow.get() { 12.0 } else { 24.0 };
+    let mut body = col().w_full().max_w(980.0).gap(12.0).px(side).py(20.0);
+
+    let on = sk.list.iter().filter(|x| x.enabled).count();
+    let blurb = if sk.list.is_empty() {
+        "Instructions Hermes loads when a task calls for them. Changes apply to new chats.".to_owned()
+    } else {
+        format!("{on} of {} enabled. Hermes loads a skill when a task calls for it; changes apply to new chats.", sk.list.len())
+    };
+    let head = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(text(blurb).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().wrap())
+        .child(Button::new("Refresh").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut State| s.h.skills_refresh()).build(k));
+    body = body.child(head.key("skills-head"));
+    body = body.child(
+        TextInput::new(&s.skill_filter)
+            .placeholder("Search skills by name, category or what they do")
+            .width(None)
+            .leading_icon(&rune_kit::glyphs::SEARCH)
+            .clear_button()
+            .on_edit(|s: &mut State| &mut s.skill_filter)
+            .build(k)
+            .key("skills-filter"),
+    );
+    let off = sk.list.len() - on;
+    let status = SegmentedControl::new(&[format!("All {}", sk.list.len()), format!("On {on}"), format!("Off {off}")], Some(s.skill_status as usize))
+        .label("Show")
+        .on_pick(|s: &mut State, i, _| s.skill_status = [SkillStatus::All, SkillStatus::On, SkillStatus::Off][i.min(2)])
+        .build(k);
+    let group = SegmentedControl::new(&["Category", "Source", "None"], Some(s.skill_group as usize))
+        .label("Group by")
+        .on_pick(|s: &mut State, i, _| s.skill_group = [SkillGroup::Category, SkillGroup::Source, SkillGroup::None][i.min(2)])
+        .build(k);
+    body = body.child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .flex_wrap()
+            .center_y()
+            .child(row().gap(6.0).center_y().child(text("Show").font(k.ty.small).color(c.text_faint)).child(status))
+            .child(row().gap(6.0).center_y().child(text("Group by").font(k.ty.small).color(c.text_faint)).child(group))
+            .key("skills-controls"),
+    );
+    if let Some(e) = &sk.error {
+        body = body.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).key("skills-error"));
+    }
+    if !sk.loaded {
+        body = body.child(row().w_full().center().py(40.0).child(rune_kit::Spinner::new().build(k)).key("skills-loading"));
+    } else if sk.list.is_empty() && sk.error.is_none() {
+        body = body.child(col().w_full().items_center().pt(80.0).child(text("No skills installed").font(k.ty.body).color(c.text_muted)).key("skills-empty"));
+    }
+
+    // The matches, best first while searching (alphabetical otherwise, as the backend's list is).
+    let words: Vec<String> = s.skill_filter.text.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    let mut shown: Vec<(u32, &hermes::Skill)> = sk
+        .list
+        .iter()
+        .filter(|x| match s.skill_status {
+            SkillStatus::All => true,
+            SkillStatus::On => x.enabled,
+            SkillStatus::Off => !x.enabled,
+        })
+        .filter_map(|x| skill_score(x, &words).map(|sc| (sc, x)))
+        .collect();
+    shown.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    if sk.loaded && !sk.list.is_empty() && shown.is_empty() {
+        body = body.child(text("No matching skills").font(k.ty.small).color(c.text_faint).px(4.0).py(8.0).key("skills-none"));
+    }
+
+    // Groups in order of their best match while searching, else alphabetically ("Other" last).
+    let title_of = |x: &hermes::Skill| match s.skill_group {
+        SkillGroup::Category => skill_category(&x.category),
+        SkillGroup::Source => skill_source(x).to_owned(),
+        SkillGroup::None => String::new(),
+    };
+    let mut groups: Vec<(String, Vec<&hermes::Skill>)> = Vec::new();
+    for (_, x) in &shown {
+        let t = title_of(x);
+        match groups.iter_mut().find(|(g, _)| *g == t) {
+            Some((_, v)) => v.push(x),
+            None => groups.push((t, vec![x])),
+        }
+    }
+    if words.is_empty() {
+        groups.sort_by(|a, b| (a.0 == "Other", &a.0).cmp(&(b.0 == "Other", &b.0)));
+    }
+    let searching = !words.is_empty();
+    for (title, skills) in groups {
+        let grid_key = format!("grid/{title}");
+        if !title.is_empty() {
+            // Collapsible; a search shows every group open.
+            let collapsed = !searching && s.skill_collapsed.contains(&title);
+            let on = skills.iter().filter(|x| x.enabled).count();
+            let t = title.clone();
+            let chevron = if collapsed { &rune_kit::glyphs::CHEVRON_RIGHT } else { &rune_kit::glyphs::CHEVRON_DOWN };
+            body = body.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .pt(8.0)
+                    .child(IconButton::new(chevron).label(if collapsed { "Expand" } else { "Collapse" }).variant(IconButtonVariant::Ghost).on_press(move |s: &mut State| {
+                        if !s.skill_collapsed.remove(&t) {
+                            s.skill_collapsed.insert(t.clone());
+                        }
+                    }).build(k))
+                    .child(text(title.clone()).font(k.ty.ui_medium).color(c.text_base).shrink().truncate())
+                    .child(text(format!("{on} of {} on", skills.len())).font(k.ty.small).color(c.text_faint))
+                    .key(format!("group/{title}")),
+            );
+            if collapsed {
+                continue;
+            }
+        }
+        let mut grid = col().w_full().auto_fill_columns(260.0).gap(10.0);
+        for x in skills {
+            grid = grid.child(skill_card(s, x, k).key(format!("skill/{}", x.name)));
+        }
+        body = body.child(grid.key(grid_key));
+    }
+    col().w_full().h_full().min_h(0.0).items_center().scroll(ScrollSpec { stick_bottom: false }).child(body)
+}
+
+fn skill_card(s: &State, x: &hermes::Skill, k: &Kit) -> El {
+    let c = &k.c;
+    let busy = s.h.skills.busy.contains(&x.name);
+    let (n, on) = (x.name.clone(), x.enabled);
+    let mut toggle = row().gap(6.0).center_y();
+    if busy {
+        toggle = toggle.child(rune_kit::Spinner::new().build(k));
+    }
+    toggle = toggle.child(Switch::new(on).label(format!("Enable {}", x.name)).hide_label().on_toggle(move |s: &mut State| s.h.skill_toggle(&n, !on)).build(k));
+    let top = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(x.name.clone()).font(k.ty.ui_medium).color(if on { c.text_base } else { c.text_muted }).truncate().shrink().grow(1.0))
+        .child(toggle);
+    let mut card = col().w_full().h_full().gap(6.0).padding(12.0).radius(10.0).fill(if on { c.layer_01 } else { c.bg_deep }).border(1.0, c.border_base).child(top);
+    card = card.child(
+        text(if x.description.is_empty() { "No description".to_owned() } else { x.description.clone() })
+            .font(k.ty.small)
+            .color(if on { c.text_muted } else { c.text_faint })
+            .wrap()
+            .max_lines(3)
+            .grow(1.0),
+    );
+    // What it is, at a glance: its category (when grouped otherwise), where it came from, use.
+    let mut meta = Vec::new();
+    if s.skill_group != SkillGroup::Category && !x.category.is_empty() {
+        meta.push(skill_category(&x.category));
+    }
+    if s.skill_group != SkillGroup::Source && x.provenance != "bundled" && !x.provenance.is_empty() {
+        meta.push(skill_source(x).to_owned());
+    }
+    if x.usage > 0 {
+        meta.push(if x.usage == 1 { "Used once".to_owned() } else { format!("Used {} times", x.usage) });
+    }
+    if !meta.is_empty() {
+        card = card.child(text(meta.join("  ·  ")).font(k.ty.small).color(c.text_faint).truncate());
+    }
+    card
 }
 
 fn cron_form(s: &State, k: &Kit) -> El {
@@ -1010,7 +1694,7 @@ fn cron_form(s: &State, k: &Kit) -> El {
         .child(label("Deliver to").pt(4.0))
         .child(
             TextInput::new(&f.deliver)
-                .placeholder("local (keep it here), or telegram, discord, whatsapp…")
+                .placeholder("talaria (a notification here), or telegram, talaria,telegram…")
                 .width(None)
                 .on_edit(|s: &mut State| &mut s.cron_form.deliver)
                 .build(k)
@@ -1024,7 +1708,7 @@ fn cron_form(s: &State, k: &Kit) -> El {
         create.on_press(|s: &mut State| {
             let f = &s.cron_form;
             let (n, sc, p, d) = (f.name.text.clone(), f.schedule.text.clone(), f.prompt.text.clone(), f.deliver.text.clone());
-            let deliver = if d.trim().is_empty() { "local".to_owned() } else { d };
+            let deliver = if d.trim().is_empty() { hermes::DELIVER_HERE.to_owned() } else { d };
             s.h.cron_add(&n, &sc, &p, &deliver);
         })
     } else {
@@ -1169,6 +1853,9 @@ fn settings_page(s: &State, k: &Kit) -> El {
     if let Some(e) = problem {
         form = form.child(text(e).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).pt(4.0));
     }
+    if s.h.can_push() && s.h.conn == Conn::Connected {
+        form = form.child(notifications_section(s, k));
+    }
     // Scrolls: on a phone the form outgrows the screen, more so above the soft keyboard.
     col()
         .key("settings-body")
@@ -1178,6 +1865,50 @@ fn settings_page(s: &State, k: &Kit) -> El {
         .items_center()
         .scroll(ScrollSpec { stick_bottom: false })
         .child(col().w_full().items_center().padding(24.0).pt(48.0).child(form))
+}
+
+/// Push notifications on the connected Hermes: on, or a button that has Hermes set them up.
+fn notifications_section(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let (status, color, setup) = match &s.h.push_state {
+        hermes::PushState::On => ("On: Hermes notifies this phone when a reply finishes, it needs you, or a scheduled task runs.".to_owned(), c.text_muted, false),
+        hermes::PushState::Unknown => ("Checking…".to_owned(), c.text_faint, false),
+        hermes::PushState::NoPlugin => ("Off: this Hermes doesn't have the Talaria plugin yet. Hermes can install it itself: the button writes the request into a new chat for you to read and send.".to_owned(), c.text_muted, true),
+        hermes::PushState::Failed(e) => (format!("Couldn't turn them on: {e}"), c.danger.fg, true),
+    };
+    let mut buttons = row().gap(8.0).pt(4.0);
+    if setup {
+        buttons = buttons.child(
+            Button::new("Set up on Hermes")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    // A new chat with the prompt in the composer, to read (and edit) before sending.
+                    // The keyboard stays down so the whole prompt shows.
+                    s.open(None);
+                    s.composer = TextEdit::new(hermes::PUSH_SETUP_PROMPT);
+                    s.composer.focused = false;
+                })
+                .build(k)
+                .key("push-setup"),
+        );
+    }
+    if s.h.push_state != hermes::PushState::On {
+        buttons = buttons.child(
+            Button::new("Check again")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.h.register_push())
+                .build(k)
+                .key("push-check"),
+        );
+    }
+    col()
+        .gap(6.0)
+        .pt(20.0)
+        .child(text("Notifications").font(k.ty.small_medium).color(c.text_muted))
+        .child(text(status).font(k.ty.small).color(color).wrap().selectable(true))
+        .child(buttons)
 }
 
 // ------------------------------------------------------------------------------------ app
@@ -1215,8 +1946,16 @@ fn kit(dark: bool) -> Kit {
             s.line_height *= TEXT_SCALE;
         }
     }
+    if cfg!(target_os = "android") {
+        // Menus sized for a finger: Android's own menu rows are 48 dp.
+        k.metrics.popup_row = Some(rune_kit::PopupRowMetrics { height: 44.0, ..rune_kit::PopupRowMetrics::kit(&k) });
+        k.metrics.menu = Some(rune_kit::MenuMetrics { padding: 6.0, standard_padding: 6.0, ..rune_kit::MenuMetrics::kit(&k) });
+    }
     k
 }
+
+/// The narrowest a right-click (long-press) menu gets: wider on a phone, for a finger.
+const MENU_MIN_WIDTH: f32 = if cfg!(target_os = "android") { 240.0 } else { 160.0 };
 
 /// The system bars and cutouts (`[top, right, bottom, left]`) and the soft keyboard's overlap.
 /// All zero on desktop.
@@ -1242,11 +1981,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = match s.page {
         Page::Settings => settings_page(s, &k),
         Page::Cron => cron_page(s, &k),
-        Page::Chat => chat_pane(s, &k, dark, &mut layer),
+        Page::Skills => skills_page(s, &k),
+        Page::Chat => chat_pane(s, &k, dark, cx.hover_none(), &mut layer),
     };
     let title = match s.h.selected.as_deref() {
         _ if s.page == Page::Settings => "Connection".to_owned(),
         _ if s.page == Page::Cron => "Scheduled tasks".to_owned(),
+        _ if s.page == Page::Skills => "Skills".to_owned(),
         None => "New chat".to_owned(),
         Some(id) => s.h.row(id).map(|r| r.display_title().to_owned()).unwrap_or_else(|| "Chat".into()),
     };
@@ -1288,20 +2029,30 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 /// The view's last layer: the chat menu, and Android's system bars and soft keyboard.
 fn finish(s: &State, cx: &mut Cx<State>, k: &Kit, body: El, mut layer: Vec<El>) -> El {
-    // The right-click menu on a chat in the sidebar.
-    let target = s.menu.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
-    let (rename_id, archive_id) = (target.clone(), target);
-    let listed = s.menu.as_ref().is_some_and(|(id, _)| s.h.row(id).is_some());
-    let mut menu = context_menu("chat-menu", body, s.menu.as_ref().map(|(_, p)| *p));
-    if listed {
-        menu = menu.item(MenuItem::new("Rename").on_select(move |s: &mut State| s.start_rename(&rename_id)));
-    }
-    let body = menu
-        .item(MenuItem::new("Archive").on_select(move |s: &mut State| {
+    // The right-click (long-press) menu: on a chat in the sidebar, or on a message. One menu, so
+    // the page keeps a single anchor (a second would stop it stretching to the window).
+    let point = s.menu.as_ref().map(|(_, p)| *p).or_else(|| s.msg_menu.as_ref().map(|(_, _, p)| *p));
+    let mut menu = context_menu("chat-menu", body, point).min_width(MENU_MIN_WIDTH);
+    if let Some((id, _)) = &s.menu {
+        let (rename_id, archive_id) = (id.clone(), id.clone());
+        if s.h.row(id).is_some() {
+            menu = menu.item(MenuItem::new("Rename").on_select(move |s: &mut State| s.start_rename(&rename_id)));
+        }
+        menu = menu.item(MenuItem::new("Archive").on_select(move |s: &mut State| {
             s.menu = None;
             s.h.set_archived(&archive_id, true);
-        }))
-        .on_close(|s: &mut State| s.menu = None)
+        }));
+    } else {
+        menu = message_menu(s, menu);
+    }
+    if let Some(t) = popup(s, cx, k) {
+        layer.push(t);
+    }
+    let body = menu
+        .on_close(|s: &mut State| {
+            s.menu = None;
+            s.msg_menu = None;
+        })
         .build(k, &mut layer);
     // Android: keep clear of the status/navigation bars and cutouts, and lift the composer above
     // the soft keyboard (all zero on desktop).
@@ -1320,10 +2071,78 @@ fn finish(s: &State, cx: &mut Cx<State>, k: &Kit, body: El, mut layer: Vec<El>) 
     rune_kit::root(body, layer)
 }
 
+/// The popup over the chat, above the composer: "Forking…" while a fork is on the wire, then
+/// its outcome.
+fn popup(s: &State, cx: &Cx<State>, k: &Kit) -> Option<El> {
+    let toast = if s.h.forking {
+        rune_kit::Toast::new("popup", "Forking…").lead(rune_kit::Spinner::new().build(k))
+    } else {
+        let p = s.popup.as_ref()?;
+        let mut t = rune_kit::Toast::new(format!("popup-{}", p.id), p.title.clone()).icon(k, if p.error { &rune_kit::glyphs::WARNING } else { &FORK });
+        if !p.detail.is_empty() {
+            t = t.description(p.detail.clone());
+        }
+        t.on_close(|s: &mut State| s.popup = None)
+    };
+    let ([_, right, bottom, left], keyboard) = insets(cx);
+    let (w, _) = cx.window_size();
+    let narrow = s.narrow.get();
+    // Over the composer, centred in the chat on a phone; at the chat's bottom right otherwise.
+    let width = if narrow { (w - left - right - 32.0).min(420.0) } else { 340.0 };
+    let side = if narrow { (w - width) / 2.0 } else { 32.0 };
+    let lift = bottom.max(keyboard) + if narrow { 150.0 } else { 140.0 };
+    Some(rune_kit::ToastRegion::new().pin(None, None, Some(side), Some(lift)).toast(toast.width(width).build(k)).build(k))
+}
+
+/// The right-click (long-press) menu's items for a message: copy it, and edit / rewind / fork there.
+fn message_menu(s: &State, mut menu: rune_kit::Menu) -> rune_kit::Menu {
+    let target = s.msg_menu.as_ref().and_then(|(c, i, _)| Some((c.clone(), *i, s.h.chats.get(c)?)));
+    if let Some((key, i, chat)) = target {
+        let rewrite = s.h.can_rewrite(&key);
+        let copy = |t: &String| {
+            let t = t.clone();
+            MenuItem::new("Copy").on_select_tx(move |s: &mut State, tx| {
+                s.msg_menu = None;
+                tx.copy(t.clone());
+            })
+        };
+        let (k1, k2) = (key.clone(), key.clone());
+        match chat.items.get(i) {
+            Some(Item::User { text, .. }) => {
+                menu = menu
+                    .item(copy(text))
+                    .item(MenuItem::new("Edit").disabled(!rewrite).on_select(move |s: &mut State| s.start_edit(&k1, i)))
+                    .item(MenuItem::new("Rewind to here").disabled(!rewrite).on_select(move |s: &mut State| s.rewind_to(&k2, i)));
+            }
+            Some(Item::Assistant { text, .. }) => {
+                let later = chat.turns_through(i) < chat.turns();
+                menu = menu
+                    .item(copy(text))
+                    .item(MenuItem::new("Fork from here").description("A new chat with everything up to here").disabled(!s.h.can_fork(&key)).on_select(move |s: &mut State| s.fork_at(&k1, i)))
+                    .item(MenuItem::new("Rewind to here").disabled(!rewrite || !later).on_select(move |s: &mut State| s.rewind_to(&k2, i)));
+            }
+            _ => {}
+        }
+    }
+    menu
+}
+
 fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
     if ev.is_command('n') {
         s.open(None);
         return true;
+    }
+    // Escape (Android's Back) first closes whatever is open over the chat: a menu, an edit.
+    if ev.key == rune::Key::Escape && ev.mods == rune::Mods::default() {
+        if s.menu.is_some() || s.msg_menu.is_some() || s.model_menu {
+            s.menu = None;
+            s.msg_menu = None;
+            s.model_menu = false;
+            return true;
+        }
+        if s.editing.take().is_some() {
+            return true;
+        }
     }
     // Narrow layout: Escape (Android's Back) goes from a page back to the chat list; from the
     // list it falls through, and Back leaves the app.
@@ -1345,7 +2164,62 @@ fn icon_file() -> std::path::PathBuf {
     p
 }
 
+/// The app's state, before it connects.
+fn new_state(net: Net, cfg: Config) -> State {
+    let mut composer = TextEdit::new("");
+    composer.focused = true;
+    let mut s = State {
+        h: Hermes::new(net),
+        form: Form::from(&cfg),
+        cfg,
+        sidebar: PaneState::new(290.0).range(200.0, 520.0),
+        composer,
+        filter: TextEdit::new(""),
+        collapsed: HashSet::new(),
+        shown: HashMap::new(),
+        runs_shown: HashMap::new(),
+        page: Page::Chat,
+        menu: None,
+        renaming: None,
+        model_menu: false,
+        rename: TextEdit::new(""),
+        cron_form: CronForm::default(),
+        skill_filter: TextEdit::new(""),
+        skill_group: SkillGroup::default(),
+        skill_status: SkillStatus::default(),
+        skill_collapsed: HashSet::new(),
+        pending_open: None,
+        confirm_delete: None,
+        list_open: true,
+        narrow: std::cell::Cell::new(false),
+        msg_menu: None,
+        hover_msg: None,
+        open_tools: HashSet::new(),
+        editing: None,
+        edit: TextEdit::new(""),
+        popup: None,
+        popups: 0,
+        popup_timer: None,
+    };
+    s.h.select(None);
+    s
+}
+
 /// Builds and runs the app: `main` on desktop, `JNI_OnLoad` (via `android_main!`) on Android.
+/// Posts one system notification; a click opens `chat`.
+#[cfg(not(target_os = "android"))]
+fn post_notice(chat: String, title: String, body: String) {
+    let n = rune_notify::Notification::new(format!("hermes-{chat}"), title).body(body).info("chat", chat);
+    // Posting can wait on the system (D-Bus on Linux): keep it off the UI thread.
+    std::thread::spawn(move || {
+        rune_notify::post(&n);
+    });
+}
+
+/// Android: Hermes pushes these itself (hermes-plugin/talaria), app running or not.
+#[cfg(target_os = "android")]
+fn post_notice(_chat: String, _title: String, _body: String) {}
+
 pub fn run() {
     let mut spec = AppSpec::new("Talaria", (1120.0, 740.0), || unreachable!(), view);
     spec.min_size = Some((560.0, 400.0));
@@ -1355,7 +2229,24 @@ pub fn run() {
     let handle = app.handle();
     let net = Net::start({
         let handle = handle.clone();
-        move |ev| handle.update_if(move |s: &mut State, _| s.on_inbound(ev))
+        move |ev| {
+            let closer = handle.clone();
+            handle.update_if(move |s: &mut State, _| {
+                let changed = s.on_inbound(ev);
+                if let Some(id) = s.popup_timer.take() {
+                    // Closes this popup a few seconds on, unless a newer one replaced it.
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(POPUP_SECS));
+                        closer.update(move |s: &mut State, _| {
+                            if s.popup.as_ref().is_some_and(|p| p.id == id) {
+                                s.popup = None;
+                            }
+                        });
+                    });
+                }
+                changed
+            })
+        }
     });
     let cfg = config::load();
     // The pixel-art icon: from the executable's resource on Windows (crisp at every size), else the PNG.
@@ -1365,6 +2256,23 @@ pub fn run() {
     let _ = rune::set_app_icon(ICON_PNG);
     // Notifications post under this identity (on Windows, a per-user registration of the name).
     let _ = rune_notify::register(&rune_notify::Identity::new("talaria", "Talaria").icon(icon_file()));
+    #[cfg(target_os = "android")]
+    android::on_open({
+        let handle = handle.clone();
+        move |what| {
+            handle.update(move |s: &mut State, _| match what {
+                android::Open::Chat(chat) => s.open_pushed(PendingOpen::Chat(chat)),
+                android::Open::Cron(job) => s.open_pushed(PendingOpen::Cron(job)),
+            })
+        }
+    });
+    #[cfg(target_os = "android")]
+    android::on_push({
+        let handle = handle.clone();
+        move |p| {
+            handle.update(move |s: &mut State, _| s.h.set_push(hermes::PushRegistration { device: p.device, token: p.token, key: p.key, name: p.name }))
+        }
+    });
     rune_notify::on_click({
         let handle = handle.clone();
         move |click| {
@@ -1376,32 +2284,7 @@ pub fn run() {
             }
         }
     });
-    app.init(move || {
-        let mut composer = TextEdit::new("");
-        composer.focused = true;
-        let mut s = State {
-            h: Hermes::new(net),
-            form: Form::from(&cfg),
-            cfg,
-            sidebar: PaneState::new(290.0).range(200.0, 520.0),
-            composer,
-            filter: TextEdit::new(""),
-            collapsed: HashSet::new(),
-            shown: HashMap::new(),
-            runs_shown: HashMap::new(),
-            page: Page::Chat,
-            menu: None,
-            renaming: None,
-            model_menu: false,
-            rename: TextEdit::new(""),
-            cron_form: CronForm::default(),
-            confirm_delete: None,
-            list_open: true,
-            narrow: std::cell::Cell::new(false),
-        };
-        s.h.select(None);
-        s
-    })
+    app.init(move || new_state(net, cfg))
     .on_ready(move |_| handle.update(|s, _| s.connect()))
     .run();
 }

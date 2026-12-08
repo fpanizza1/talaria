@@ -10,7 +10,7 @@ use crate::State;
 use crate::net::Inbound;
 
 pub const SCENES: &[(&str, fn(&mut State))] =
-    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("models", models), ("idle", idle), ("list", list), ("draft", draft)];
+    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table)];
 
 fn feed(s: &mut State, v: Value) { s.h.on_inbound(Inbound::Frame(v)); }
 
@@ -52,6 +52,70 @@ fn connected(s: &mut State) {
     ]}}));
 }
 
+/// A finished two-exchange chat: what edit, rewind and fork act on.
+fn exchanges(s: &mut State) {
+    connected(s);
+    s.open(Some("s1".into()));
+    let id = s.h.last_id(); // session.resume
+    feed(
+        s,
+        json!({"jsonrpc": "2.0", "id": id, "result": {"session_id": "rt-1", "messages": [
+            {"role": "user", "text": "can you clean up backup.sh? it's gotten messy", "row_id": 11},
+            {"role": "tool", "name": "read_file", "context": "~/scripts/backup.sh"},
+            {"role": "assistant", "text": "Done: the paths are variables now, and it starts with `set -euo pipefail`.", "row_id": 13},
+            {"role": "user", "text": "also make it log to /var/log/backup.log", "row_id": 14},
+            {"role": "assistant", "text": "Added `exec >>/var/log/backup.log 2>&1` after the shebang.", "row_id": 15},
+        ], "info": {"model": "deepseek-flash", "provider": "deepseek"}}}),
+    );
+}
+
+/// Editing the first message in place (`--size 390x844` for a phone).
+fn edit(s: &mut State) {
+    exchanges(s);
+    s.start_edit("s1", 0);
+    s.edit = rune::TextEdit::new("can you clean up backup.sh and add logging?");
+}
+
+/// The first message's actions under the pointer, then a rewind to the first reply: one
+/// `session.undo` drops the second exchange.
+fn rewind(s: &mut State) {
+    exchanges(s);
+    s.rewind_to("s1", 2);
+    let undo = s.h.last_id();
+    assert!(s.h.chats["s1"].rewinding);
+    feed(s, json!({"jsonrpc": "2.0", "id": undo, "result": {"removed": 2}}));
+    assert!(!s.h.chats["s1"].rewinding);
+    assert_eq!(s.h.chats["s1"].turns(), 1);
+    s.hover_msg = Some(("s1".into(), 0));
+}
+
+/// The right-click / long-press menu on the first reply.
+fn menu(s: &mut State) {
+    exchanges(s);
+    s.msg_menu = Some(("s1".into(), 2, rune::PointerPress { x: 300.0, y: 200.0 }));
+}
+
+/// A fork from the first reply: `session.branch` copies both exchanges, then one `session.undo`
+/// takes the new chat back to the first.
+fn fork(s: &mut State) {
+    exchanges(s);
+    s.fork_at("s1", 2);
+    let branch = s.h.last_id();
+    s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": branch, "result": {"session_id": "rt-2", "stored_session_id": "s1b", "title": "Refactor the backup script #2",
+        "parent": "s1", "message_count": 4, "messages": [
+            {"role": "user", "text": "can you clean up backup.sh? it's gotten messy"},
+            {"role": "assistant", "text": "Done: the paths are variables now, and it starts with `set -euo pipefail`."},
+            {"role": "user", "text": "also make it log to /var/log/backup.log"},
+            {"role": "assistant", "text": "Added `exec >>/var/log/backup.log 2>&1` after the shebang."},
+        ], "info": {"model": "deepseek-flash", "provider": "deepseek"}}})));
+    let undo = s.h.last_id();
+    assert_ne!(undo, branch, "the fork rewinds past the reply");
+    s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": undo, "result": {"removed": 2}})));
+    assert_eq!(s.h.selected.as_deref(), Some("s1b"));
+    assert!(!s.h.chats["s1b"].rewinding);
+    assert_eq!(s.h.chats["s1b"].turns(), 1);
+}
+
 fn demo(s: &mut State) {
     connected(s);
     s.open(Some("s1".into()));
@@ -78,6 +142,48 @@ fn demo(s: &mut State) {
     // A turn finishing in another chat marks it unread; a running one shows busy.
     s.h.chats.entry("s2".into()).or_default().unread = true;
     s.h.chats.entry("s4".into()).or_default().running = true;
+}
+
+/// A run of tool calls folded to one line, a long status line, and a question whose choices are
+/// whole sentences (`--size 390x844` for a phone).
+fn ask(s: &mut State) {
+    connected(s);
+    s.list_open = false;
+    s.open(Some("s5".into()));
+    let id = s.h.last_id();
+    feed(s, json!({"jsonrpc": "2.0", "id": id, "result": {"session_id": "rt-5", "message_count": 1, "messages": [
+        {"role": "user", "text": "find me flights to Lisbon next month"},
+    ], "info": {"model": "deepseek-flash", "provider": "deepseek"}}}));
+    event(s, "message.start", "rt-5", json!({}));
+    for (n, (name, ctx)) in [("web_search", "flights to Lisbon in January from Montevideo"), ("browser_navigate", "https://www.example-airline.com/booking/search?from=MVD&to=LIS"), ("browser_snapshot", "")].iter().enumerate() {
+        let tid = format!("t{n}");
+        event(s, "tool.start", "rt-5", json!({"tool_id": tid, "name": name, "context": ctx}));
+        event(s, "tool.complete", "rt-5", json!({"tool_id": tid, "name": name, "summary": ""}));
+    }
+    feed(s, json!({"jsonrpc": "2.0", "id": "srq-2", "method": "clarify", "params": {"session_id": "rt-5", "questions": [{"qid": "q1",
+        "question": "Which of these itineraries should I look at more closely?",
+        "choices": ["The cheapest one, with a 9 hour layover in São Paulo and a late-night arrival", "The fastest one, direct with TAP on the 14th, about 40% more expensive", "Something in between: one short layover in Madrid, arriving in the afternoon"]}]}}));
+    event(s, "status.update", "rt-5", json!({"text": "Iteration budget reached (60/60) — asking Hermes to summarize what it found so far"}));
+}
+
+/// A reply with a table wider than a phone, which scrolls sideways (`--size 390x844`).
+fn table(s: &mut State) {
+    connected(s);
+    s.list_open = false;
+    s.open(Some("s5".into()));
+    let id = s.h.last_id();
+    feed(s, json!({"jsonrpc": "2.0", "id": id, "result": {"session_id": "rt-5", "message_count": 2, "messages": [
+        {"role": "user", "text": "compare the flights"},
+        {"role": "assistant", "text": "Here are the options:
+
+| Airline | Departure | Arrival | Layovers | Duration | Price (USD) | Baggage |
+|---|---|---|---|---|---|---|
+| TAP Air Portugal | 2027-01-14 22:05 | 2027-01-15 13:40 | none | 11h 35m | $1,480 | 1 × 23 kg |
+| LATAM | 2027-01-14 06:10 | 2027-01-15 07:55 | São Paulo (GRU), 9h 20m | 21h 45m | $890 | carry-on only |
+| Iberia | 2027-01-14 13:30 | 2027-01-15 12:15 | Madrid (MAD), 2h 05m | 18h 45m | $1,120 | 1 × 23 kg |
+
+The Iberia one is the best balance."},
+    ], "info": {"model": "deepseek-flash", "provider": "deepseek"}}}));
 }
 
 fn grouped(s: &mut State) {
@@ -141,6 +247,29 @@ fn cron(s: &mut State) {
     s.cron_form.schedule = rune::TextEdit::new("0 19 * * 2,5");
 }
 
+fn skills(s: &mut State) {
+    connected(s);
+    s.open_skills();
+    let id = s.h.last_id(); // GET /api/skills
+    let skill = |name: &str, desc: &str, cat: &str, on: bool, prov: &str, usage: u64| {
+        json!({"name": name, "description": desc, "category": cat, "enabled": on, "locked": false, "usage": usage, "provenance": prov})
+    };
+    s.h.on_inbound(Inbound::Http { id, result: Some(Ok(json!([
+        skill("claude-code", "Delegate coding to Claude Code CLI (features, PRs).", "autonomous-ai-agents", true, "bundled", 4),
+        skill("codex", "Delegate coding to OpenAI Codex CLI (features, PRs).", "autonomous-ai-agents", false, "bundled", 0),
+        skill("homelab-health-watchdog", "Check disks, containers and backups on the homelab and report anything off.", "devops", true, "agent", 12),
+        skill("tailscale-funnel-public-service", "Expose a local service publicly through Tailscale Funnel.", "devops", true, "agent", 1),
+        skill("email-inbox-triage", "Sort unread mail into act / read / archive and draft replies.", "email", true, "hub", 7),
+        skill("himalaya", "Read and send email from the terminal with himalaya.", "email", true, "bundled", 0),
+        skill("obsidian", "Read and write notes in an Obsidian vault.", "note-taking", false, "bundled", 0),
+        skill("docx", "Create and edit Word documents.", "productivity", true, "bundled", 3),
+        skill("notion", "Search and update Notion pages and databases.", "productivity", false, "bundled", 0),
+        skill("pdf", "Read, merge, split and fill PDFs.", "productivity", true, "bundled", 9),
+        skill("arxiv", "Search arXiv and summarise papers.", "research", true, "bundled", 2),
+        skill("sheerid-verification-triage", "", "", true, "external", 0),
+    ]))) });
+}
+
 fn models(s: &mut State) {
     demo(s);
     s.model_menu = true;
@@ -153,4 +282,81 @@ fn idle(s: &mut State) {
 "}));
     s.h.chats.get_mut("s1").unwrap().running = false;
     s.composer = rune::TextEdit::new("looks good, ship it");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime, TouchPhase};
+
+    /// A phone: its size and density, system bars, and a finished chat.
+    fn phone() -> Runtime<State> {
+        let net = crate::net::Net::start(|_| {});
+        let mut rt = Runtime::new(crate::new_state(net, crate::config::Config::default()), crate::view, (393.0, 873.0), Env::new(true, 2.75));
+        rt.set_touch_controls(true);
+        rt.set_safe_area([28.0, 0.0, 24.0, 0.0]);
+        exchanges(&mut rt.state);
+        settle(&mut rt);
+        rt
+    }
+
+    fn settle(rt: &mut Runtime<State>) {
+        for _ in 0..5 {
+            rt.frame(0.016);
+        }
+    }
+
+    fn hold(rt: &mut Runtime<State>, (x, y): (f32, f32)) {
+        rt.touch(1, TouchPhase::Started, x, y, 0.0);
+        for _ in 0..50 {
+            rt.frame(0.016);
+        }
+        rt.touch(1, TouchPhase::Ended, x, y, 0.81);
+        settle(rt);
+    }
+
+    fn tap(rt: &mut Runtime<State>, (x, y): (f32, f32)) {
+        rt.touch(2, TouchPhase::Started, x, y, 1.0);
+        rt.frame(0.016);
+        rt.touch(2, TouchPhase::Ended, x, y, 1.05);
+        settle(rt);
+    }
+
+    fn escape(rt: &mut Runtime<State>) {
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        settle(rt);
+    }
+
+    fn at(rt: &Runtime<State>, key: &str) -> (f32, f32) {
+        rt.find(key).unwrap_or_else(|| panic!("no {key} on screen"))
+    }
+
+    #[test]
+    fn long_press_menu_closes_on_tap_outside_and_back() {
+        for msg in ["msg/s1/0", "msg/s1/2", "msg/s1/4"] {
+            let mut rt = phone();
+            let p = at(&rt, msg);
+            hold(&mut rt, p);
+            assert!(rt.state.msg_menu.is_some(), "a long press on {msg} opens its menu");
+            tap(&mut rt, (20.0, 820.0));
+            assert!(rt.state.msg_menu.is_none(), "a tap outside closes {msg}'s menu");
+
+            hold(&mut rt, p);
+            assert!(rt.state.msg_menu.is_some());
+            escape(&mut rt);
+            assert!(rt.state.msg_menu.is_none(), "Back closes {msg}'s menu");
+        }
+    }
+
+    #[test]
+    fn long_press_menu_item_runs() {
+        let mut rt = phone();
+        let p = at(&rt, "msg/s1/0");
+        hold(&mut rt, p);
+        // Copy, then Edit.
+        let edit = at(&rt, "chat-menu-item1");
+        tap(&mut rt, edit);
+        assert!(rt.state.msg_menu.is_none(), "picking an item closes the menu");
+        assert_eq!(rt.state.editing, Some(("s1".to_owned(), 0)), "Edit opens the message for editing");
+    }
 }
