@@ -90,7 +90,7 @@ pub enum Item {
     /// What the user sent, and its stored row (from a resumed transcript): the durable address
     /// an edit truncates at. `None` for messages sent here, and after a rewind (which rewrites
     /// the rows, so every id read earlier is stale).
-    User { text: String, row_id: Option<i64> },
+    User { text: String, row_id: Option<i64>, files: Vec<String> },
     Assistant { text: String, streaming: bool },
     Tool { id: String, name: String, context: String, summary: String, done: bool },
     /// A slash command the user ran (`slash.exec`), and what it printed. Not part of the stored
@@ -124,6 +124,76 @@ pub struct Question {
     pub answer: TextEdit,
 }
 
+/// The most a single attachment may be: the backend's cap for an image sent as bytes.
+pub const ATTACH_MAX_BYTES: usize = 25 * 1024 * 1024;
+
+/// A file picked to go with the next message.
+#[derive(Clone)]
+pub struct Attachment {
+    pub name: String,
+    pub data: std::sync::Arc<Vec<u8>>,
+    /// An image the model can look at (PNG, JPEG, GIF, WebP or BMP, by its bytes); anything else
+    /// is staged in the chat's workspace and referenced as `@file:`.
+    pub image: bool,
+}
+
+impl Attachment {
+    pub fn new(name: impl Into<String>, data: Vec<u8>) -> Attachment {
+        let image = is_image(&data);
+        Attachment { name: name.into(), data: std::sync::Arc::new(data), image }
+    }
+}
+
+/// The image types the backend accepts, by their first bytes (as it checks them).
+fn is_image(d: &[u8]) -> bool {
+    d.starts_with(b"\x89PNG\r\n\x1a\n")
+        || d.starts_with(b"\xff\xd8\xff")
+        || d.starts_with(b"GIF87a")
+        || d.starts_with(b"GIF89a")
+        || d.starts_with(b"BM")
+        || (d.len() >= 12 && d.starts_with(b"RIFF") && &d[8..12] == b"WEBP")
+}
+
+/// A message whose attachments are on their way up; it is submitted once they all are.
+struct Outgoing {
+    text: String,
+    /// Attachments still on the wire.
+    left: usize,
+    /// The `@file:` references of the files staged so far.
+    refs: Vec<String>,
+    error: Option<String>,
+}
+
+/// One step of the agent's task list (its todo tool).
+#[derive(Clone, Debug)]
+pub struct Todo {
+    pub id: String,
+    pub content: String,
+    /// `pending`, `in_progress`, `completed` or `cancelled`.
+    pub status: String,
+    /// The step this one is a subtask of.
+    pub parent: Option<String>,
+}
+
+/// A delegated worker (subagent) of a chat's turn.
+#[derive(Clone, Debug)]
+pub struct Subagent {
+    pub id: String,
+    pub goal: String,
+    /// `running` until it ends: then `completed`, `failed`, `interrupted`, …
+    pub status: String,
+    /// What it did last ("Ran ls -la", "Thinking…"), or its summary once done.
+    pub last: String,
+    pub tools: u64,
+    pub started: f64,
+    /// How long it ran, once done.
+    pub took: Option<f64>,
+}
+
+impl Subagent {
+    pub fn running(&self) -> bool { self.status == "running" }
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub runtime_id: Option<String>,
@@ -139,6 +209,17 @@ pub struct Chat {
     pub model: Option<(String, String)>,
     /// A rewind (`session.undo`, once per removed turn) is on the wire.
     pub rewinding: bool,
+    /// Attachments for the first queued message, sent once the session is live.
+    queued_files: Vec<Attachment>,
+    /// A message waiting for its attachments to reach the backend.
+    outgoing: Option<Outgoing>,
+    /// The agent's task list, newest snapshot (`todo.updated`), and its revision.
+    pub todos: Vec<Todo>,
+    todo_rev: i64,
+    /// This turn's delegated workers, in the order they started.
+    pub subagents: Vec<Subagent>,
+    /// How full the context window is: tokens used, the window, percent.
+    pub context: Option<(u64, u64, u64)>,
 }
 
 impl Chat {
@@ -173,6 +254,87 @@ impl Chat {
             if let Item::User { row_id, .. } = item {
                 *row_id = None;
             }
+        }
+    }
+
+    /// Takes a task-list snapshot (`{todos, revision}`) unless a newer one is already here.
+    fn set_todos(&mut self, j: &Value) {
+        let Some(list) = j.get("todos").and_then(Value::as_array) else { return };
+        let rev = j.get("revision").and_then(Value::as_i64).unwrap_or(0);
+        if rev < self.todo_rev {
+            return;
+        }
+        self.todo_rev = rev;
+        self.todos = list
+            .iter()
+            .map(|t| Todo {
+                id: str_of(t, "id"),
+                content: str_of(t, "content"),
+                status: Some(str_of(t, "status")).filter(|s| !s.is_empty()).unwrap_or_else(|| "pending".into()),
+                parent: Some(str_of(t, "parent")).filter(|s| !s.is_empty()),
+            })
+            .collect();
+    }
+
+    /// Takes the context window's fill from a usage report (`context_used` / `_max` / `_percent`).
+    fn set_usage(&mut self, u: &Value) {
+        let n = |k: &str| u.get(k).and_then(Value::as_u64);
+        if let (Some(used), Some(max)) = (n("context_used"), n("context_max")) {
+            if max > 0 {
+                self.context = Some((used, max, n("context_percent").unwrap_or(used * 100 / max)));
+            }
+        }
+    }
+
+    /// A `subagent.*` event: a worker starting, working, or done.
+    fn on_subagent(&mut self, kind: &str, p: &Value) {
+        let id = Some(str_of(p, "subagent_id")).filter(|s| !s.is_empty()).unwrap_or_else(|| {
+            format!("{}#{}", str_of(p, "goal"), p.get("task_index").and_then(Value::as_u64).unwrap_or(0))
+        });
+        let i = match self.subagents.iter().position(|s| s.id == id) {
+            Some(i) => i,
+            None => {
+                self.subagents.push(Subagent {
+                    id,
+                    goal: String::new(),
+                    status: "running".into(),
+                    last: String::new(),
+                    tools: 0,
+                    started: now(),
+                    took: None,
+                });
+                self.subagents.len() - 1
+            }
+        };
+        let s = &mut self.subagents[i];
+        let goal = str_of(p, "goal");
+        if !goal.is_empty() {
+            s.goal = first_line(&goal);
+        }
+        if let Some(n) = p.get("tool_count").and_then(Value::as_u64) {
+            s.tools = n;
+        }
+        match kind {
+            "subagent.tool" => {
+                s.tools = s.tools.max(1);
+                let name = str_of(p, "tool_name");
+                let what = first_line(&str_of(p, "text"));
+                s.last = match (name.is_empty(), what.is_empty()) {
+                    (false, false) => format!("{name}: {what}"),
+                    (false, true) => name,
+                    _ => what,
+                };
+            }
+            "subagent.thinking" => s.last = "Thinking…".into(),
+            "subagent.complete" => {
+                s.status = Some(str_of(p, "status")).filter(|v| !v.is_empty() && v != "running").unwrap_or_else(|| "completed".into());
+                let summary = first_line(&str_of(p, "summary"));
+                if !summary.is_empty() {
+                    s.last = summary;
+                }
+                s.took = p.get("duration_seconds").and_then(Value::as_f64).or(Some(now() - s.started));
+            }
+            _ => {}
         }
     }
 
@@ -273,6 +435,10 @@ enum Pending {
     /// `GET /api/actions/<action>/status` of that skill's install (or uninstall), and how many
     /// polls it has had.
     MarketPoll { ident: String, action: String, polls: u32 },
+    /// `image.attach_bytes` or `file.attach` for a chat's outgoing message.
+    Attach(String),
+    /// `subagent.interrupt` or `subagent.steer` in a chat: what it was, for an error.
+    SubagentAct { what: &'static str },
     /// `POST /api/plugins/talaria/register`.
     PushRegister,
     /// `complete.slash` for this composer text.
@@ -464,6 +630,9 @@ pub struct Hermes {
     pub slash: Slash,
     /// Text a command asked to put in the composer (`prefill`), for the UI to take.
     pub prefill: Option<String>,
+    /// Every call sent, for tests to read.
+    #[cfg(test)]
+    pub sent: Vec<Value>,
 }
 
 /// Push notifications on the connected backend, as this install's last registration found them.
@@ -536,6 +705,8 @@ impl Hermes {
             push_state: PushState::Unknown,
             slash: Slash::default(),
             prefill: None,
+            #[cfg(test)]
+            sent: Vec::new(),
         }
     }
 
@@ -553,7 +724,10 @@ impl Hermes {
         let id = self.next_id;
         self.next_id += 1;
         self.pending.insert(id, why);
-        self.net.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.net.send(&frame);
+        #[cfg(test)]
+        self.sent.push(frame);
         id
     }
 
@@ -605,13 +779,16 @@ impl Hermes {
         self.call("session.resume", json!({"session_id": id}), Pending::Resume(id.to_owned()));
     }
 
-    pub fn send(&mut self, text: String) {
+    pub fn send(&mut self, text: String) { self.send_with(text, Vec::new()); }
+
+    /// Sends a message with attachments (a slash command takes none).
+    pub fn send_with(&mut self, text: String, files: Vec<Attachment>) {
         let text = text.trim().to_owned();
-        if text.is_empty() {
+        if text.is_empty() && files.is_empty() {
             return;
         }
         let key = self.selected.clone().unwrap_or_default();
-        let command = is_command(&text);
+        let command = files.is_empty() && is_command(&text);
         let chat = self.chats.entry(key.clone()).or_default();
         if command {
             chat.items.push(Item::Command { text: text.clone(), output: String::new(), error: false, done: false });
@@ -620,16 +797,19 @@ impl Hermes {
                 return;
             }
         } else {
-            chat.items.push(Item::User { text: text.clone(), row_id: None });
+            chat.items.push(Item::User { text: text.clone(), row_id: None, files: files.iter().map(|f| f.name.clone()).collect() });
             chat.running = true;
-            chat.activity = Some("Sending…".into());
+            chat.activity = Some(if files.is_empty() { "Sending…".into() } else { "Uploading…".into() });
+            // A new turn: the last one's finished workers go.
+            chat.subagents.retain(Subagent::running);
         }
         if let Some(rt) = chat.runtime_id.clone() {
-            self.call("prompt.submit", json!({"session_id": rt, "text": text}), Pending::Submit(key.clone()));
+            self.submit(&key, &rt, text, files);
             self.bump(&key);
             return;
         }
         chat.queued.push(text);
+        chat.queued_files = files;
         if key == DRAFT {
             // The first message of a new chat creates the session, then is submitted to it.
             if !self.pending.values().any(|p| matches!(p, Pending::Create)) && self.conn == Conn::Connected {
@@ -638,6 +818,77 @@ impl Hermes {
         } else if !chat.loading {
             self.resume(&key);
         }
+    }
+
+    /// Submits a message to a live session: at once, or once its attachments are up (images
+    /// queued for the turn with `image.attach_bytes`, other files staged with `file.attach`,
+    /// whose `@file:` references go at the end of the text).
+    fn submit(&mut self, key: &str, rt: &str, text: String, files: Vec<Attachment>) {
+        if files.is_empty() {
+            self.call("prompt.submit", json!({"session_id": rt, "text": text}), Pending::Submit(key.to_owned()));
+            return;
+        }
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        if let Some(chat) = self.chats.get_mut(key) {
+            chat.outgoing = Some(Outgoing { text, left: files.len(), refs: Vec::new(), error: None });
+        }
+        for f in files {
+            let data = b64.encode(f.data.as_slice());
+            if f.image {
+                self.call("image.attach_bytes", json!({"session_id": rt, "content_base64": data, "filename": f.name}), Pending::Attach(key.to_owned()));
+            } else {
+                let url = format!("data:application/octet-stream;base64,{data}");
+                self.call("file.attach", json!({"session_id": rt, "data_url": url, "name": f.name}), Pending::Attach(key.to_owned()));
+            }
+        }
+    }
+
+    /// One attachment of a chat's outgoing message got its answer: the `@file:` reference of a
+    /// staged file, or an error. Once all have, the message goes (or the turn fails).
+    fn attached(&mut self, key: &str, reference: Option<String>, error: Option<String>) {
+        let Some(chat) = self.chats.get_mut(key) else { return };
+        let Some(out) = chat.outgoing.as_mut() else { return };
+        out.left = out.left.saturating_sub(1);
+        out.refs.extend(reference.filter(|r| !r.is_empty()));
+        if out.error.is_none() {
+            out.error = error;
+        }
+        if out.left > 0 {
+            return;
+        }
+        let out = chat.outgoing.take().unwrap();
+        if let Some(e) = out.error {
+            chat.items.push(Item::Error(format!("Couldn't attach a file: {e}")));
+            chat.running = false;
+            chat.activity = None;
+            return;
+        }
+        let Some(rt) = chat.runtime_id.clone() else { return };
+        let mut text = out.text;
+        if !out.refs.is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&out.refs.join("\n"));
+        }
+        if text.is_empty() {
+            text = "(image attached)".into();
+        }
+        chat.activity = Some("Sending…".into());
+        self.call("prompt.submit", json!({"session_id": rt, "text": text}), Pending::Submit(key.to_owned()));
+    }
+
+    /// Stops a delegated worker of a chat's turn.
+    pub fn subagent_stop(&mut self, chat: &str, id: &str) {
+        let Some(rt) = self.chats.get(chat).and_then(|c| c.runtime_id.clone()) else { return };
+        self.call("subagent.interrupt", json!({"session_id": rt, "subagent_id": id}), Pending::SubagentAct { what: "stop" });
+    }
+
+    /// Sends guidance to a delegated worker; it reads it at its next step.
+    pub fn subagent_steer(&mut self, chat: &str, id: &str, text: &str) {
+        let Some(rt) = self.chats.get(chat).and_then(|c| c.runtime_id.clone()) else { return };
+        self.call("subagent.steer", json!({"session_id": rt, "subagent_id": id, "text": text.trim()}), Pending::SubagentAct { what: "steer" });
     }
 
     /// Runs a slash command in a live chat: `slash.exec`, which says when a command must go
@@ -810,7 +1061,7 @@ impl Hermes {
             params["confirm_deep_truncate"] = json!(true);
         }
         chat.cut_at_turn(turn);
-        chat.items.push(Item::User { text, row_id: None });
+        chat.items.push(Item::User { text, row_id: None, files: Vec::new() });
         chat.running = true;
         chat.activity = Some("Sending…".into());
         self.call("prompt.submit", params.clone(), Pending::Edit { chat: chat_id.to_owned(), params });
@@ -1250,6 +1501,13 @@ impl Hermes {
                     chat.running = false;
                     chat.activity = None;
                     chat.seal_assistant();
+                    // Its uploads were cut off: say so rather than leave the message hanging.
+                    if chat.outgoing.take().is_some() {
+                        chat.items.push(Item::Error("The connection dropped before the attachments were sent".into()));
+                    }
+                    for s in chat.subagents.iter_mut().filter(|s| s.running()) {
+                        s.status = "disconnected".into();
+                    }
                     for item in chat.items.iter_mut() {
                         if let Item::Command { output, error, done: done @ false, .. } = item {
                             *output = "The connection dropped before it finished".into();
@@ -1339,6 +1597,12 @@ impl Hermes {
                 chat.running = r.get("running").and_then(Value::as_bool).unwrap_or(false);
                 if let Some(m) = model_of(r.get("info")) {
                     chat.model = Some(m);
+                }
+                if let Some(t) = r.get("todo_state") {
+                    chat.set_todos(t);
+                }
+                if let Some(u) = r.get("info").and_then(|i| i.get("usage")).or_else(|| r.get("usage")) {
+                    chat.set_usage(u);
                 }
                 if !rt.is_empty() {
                     chat.runtime_id = Some(rt.clone());
@@ -1543,6 +1807,17 @@ impl Hermes {
                 self.market.timed_out = r.get("timed_out").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
                 if let Some(m) = r.get("installed") {
                     self.market.installed = installed_map(m);
+                }
+            }
+            Pending::Attach(chat) => {
+                let reference = str_of(&r, "ref_text");
+                let error = (r.get("attached").and_then(Value::as_bool) == Some(false))
+                    .then(|| Some(str_of(&r, "message")).filter(|m| !m.is_empty()).unwrap_or_else(|| "the backend refused it".into()));
+                self.attached(&chat, Some(reference), error);
+            }
+            Pending::SubagentAct { what } => {
+                if r.get("status").and_then(Value::as_str) == Some("rejected") || r.get("found").and_then(Value::as_bool) == Some(false) {
+                    self.toast(format!("Couldn't {what} that worker: it has already finished"), true);
                 }
             }
             Pending::MarketStart(ident) => match r.get("name").and_then(Value::as_str) {
@@ -1750,6 +2025,8 @@ impl Hermes {
                 self.market.search_error = Some(msg);
             }
             Pending::MarketStart(ident) => self.market_done(&ident, Some(msg)),
+            Pending::Attach(chat) => self.attached(&chat, None, Some(msg)),
+            Pending::SubagentAct { what } => self.toast(format!("Couldn't {what} that worker: {msg}"), true),
             // A dropped poll: try again (the action keeps running on the backend).
             Pending::MarketPoll { ident, action, polls } if polls < 300 => self.market_poll(ident, action, polls + 5),
             Pending::MarketPoll { ident, .. } => self.market_done(&ident, Some(msg)),
@@ -1773,10 +2050,12 @@ impl Hermes {
         let Some(chat) = self.chats.get_mut(key) else { return };
         let Some(rt) = chat.runtime_id.clone() else { return };
         let queued = std::mem::take(&mut chat.queued);
+        // The attachments go with the first message (they were picked for it).
+        let mut files = std::mem::take(&mut chat.queued_files);
         // Only sending something makes the chat recent: opening one (resume) flushes nothing.
-        let sent = queued.iter().any(|t| !is_command(t));
+        let sent = !files.is_empty() || queued.iter().any(|t| !is_command(t));
         for text in queued {
-            if is_command(&text) {
+            if files.is_empty() && is_command(&text) {
                 let chat = self.chats.get_mut(key).unwrap();
                 if !chat.items.iter().any(|i| matches!(i, Item::Command { text: t, done: false, .. } if *t == text)) {
                     chat.items.push(Item::Command { text: text.clone(), output: String::new(), error: false, done: false });
@@ -1787,10 +2066,11 @@ impl Hermes {
             // `session.resume` replaced the transcript; keep the user's words on screen.
             let chat = self.chats.get_mut(key).unwrap();
             if !matches!(chat.items.last(), Some(Item::User { text: t, .. }) if *t == text) {
-                chat.items.push(Item::User { text: text.clone(), row_id: None });
+                chat.items.push(Item::User { text: text.clone(), row_id: None, files: files.iter().map(|f| f.name.clone()).collect() });
             }
             chat.running = true;
-            self.call("prompt.submit", json!({"session_id": rt, "text": text}), Pending::Submit(key.to_owned()));
+            let files = std::mem::take(&mut files);
+            self.submit(key, &rt, text, files);
         }
         if sent {
             self.bump(key);
@@ -1838,8 +2118,12 @@ impl Hermes {
         }
         let Some(key) = self.stored_for(sid) else { return };
         if kind == "session.info" {
+            let chat = self.chats.entry(key).or_default();
             if let Some(m) = model_of(Some(&payload)) {
-                self.chats.entry(key).or_default().model = Some(m);
+                chat.model = Some(m);
+            }
+            if let Some(u) = payload.get("usage") {
+                chat.set_usage(u);
             }
             return;
         }
@@ -1912,7 +2196,17 @@ impl Hermes {
                     }),
                 }
             }
+            "todo.updated" => chat.set_todos(&payload),
+            "session.usage" => {
+                if let Some(u) = payload.get("usage") {
+                    chat.set_usage(u);
+                }
+            }
+            k if k.starts_with("subagent.") => chat.on_subagent(k, &payload),
             "message.complete" => {
+                if let Some(u) = payload.get("usage") {
+                    chat.set_usage(u);
+                }
                 chat.seal_assistant();
                 let text = str_of(&payload, "text");
                 if !chat.streamed_this_turn() && !text.trim().is_empty() {
@@ -2135,7 +2429,7 @@ fn transcript(messages: &[Value]) -> Vec<Item> {
             _ => String::new(),
         };
         match role {
-            "user" if !text.trim().is_empty() => items.push(Item::User { text, row_id: m.get("row_id").and_then(Value::as_i64) }),
+            "user" if !text.trim().is_empty() => items.push(Item::User { text, row_id: m.get("row_id").and_then(Value::as_i64), files: Vec::new() }),
             "assistant" if !text.trim().is_empty() => items.push(Item::Assistant { text, streaming: false }),
             "tool" => items.push(Item::Tool {
                 id: str_of(m, "tool_call_id"),

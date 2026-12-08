@@ -27,6 +27,13 @@ Named for Hermes' winged sandals.
 - System notifications when a reply finishes or Hermes needs an approval / answer, while the window
   isn't focused (Android included); clicking one opens that chat
 - Streaming replies rendered as Markdown (code highlighting), tool activity lines, Stop
+- **Attachments**: the paperclip in the composer opens the system file picker (the document picker
+  on Android), or drop files on the chat (desktop). Photos and images (PNG, JPEG, GIF, WebP, BMP) go to
+  the model to look at; other files are staged in the chat's workspace on the backend and referenced
+  in the message (`@file:`). Up to 25 MB each
+- **Live progress** over the composer while Hermes works: its task list (the current step, or every
+  step with its state), the workers it delegated to with what each is doing (**Steer** sends one
+  guidance, **Stop** ends it), and how full the chat's context window is beside the send button
 - **Edit, rewind and fork**: edit one of your messages in place (Hermes drops it and everything
   after, then answers the new text); rewind to before a message of yours (its text returns to the
   composer) or to the end of a reply; fork a new chat that ends at a reply. On hover next to the

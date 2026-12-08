@@ -98,6 +98,13 @@ pub(crate) struct State {
     market_collapsed: HashSet<String>,
     /// The marketplace skill whose Uninstall asks to be pressed again (by identifier).
     confirm_uninstall: Option<String>,
+    /// Files picked (or dropped) to go with the next message.
+    attachments: Vec<hermes::Attachment>,
+    /// The task list above the composer shows every step (else the current one).
+    todos_open: bool,
+    /// The worker whose Steer field is open (chat, subagent id), and its text.
+    steer: Option<(String, String)>,
+    steer_edit: TextEdit,
     /// A tapped notification: open it once a newer listing (past this `list_seq`) arrives.
     pending_open: Option<(PendingOpen, u64)>,
     /// The scheduled task whose Delete asks to be pressed again.
@@ -235,8 +242,47 @@ impl State {
         let text = std::mem::take(&mut self.composer.text);
         self.composer = TextEdit::new("");
         self.composer.focused = true;
-        self.h.send(text);
+        let files = std::mem::take(&mut self.attachments);
+        self.h.send_with(text, files);
         self.composer_changed();
+    }
+
+    /// Adds a picked or dropped file to the next message, unless it is too big or unreadable.
+    fn attach(&mut self, name: String, bytes: Result<Vec<u8>, String>) {
+        let problem = match bytes {
+            Ok(b) if b.len() > hermes::ATTACH_MAX_BYTES => Some(too_big(&name)),
+            Ok(b) if b.is_empty() => Some(format!("{name} is empty")),
+            Ok(b) => {
+                self.attachments.push(hermes::Attachment::new(name, b));
+                None
+            }
+            Err(e) => Some(e),
+        };
+        if let Some(p) = problem {
+            // A popup, not the sidebar's banner: it shows over the chat on a phone too.
+            self.popups += 1;
+            self.popup = Some(Popup { id: self.popups, title: "Couldn't attach".into(), detail: p, icon: &rune_kit::glyphs::WARNING });
+            self.popup_timer = Some(self.popups);
+        }
+    }
+
+    /// Opens the system's file picker (the document picker on Android) for attachments.
+    fn pick_attachments(&mut self, tx: &mut Tx) {
+        let options = rune::FileDialogOptions { title: "Attach files".into(), ..Default::default() };
+        tx.pick_files(options, |s: &mut State, result, _| match result {
+            Ok(Some(handles)) => {
+                for h in handles {
+                    let name = h.name().to_owned();
+                    let bytes = match h.size() {
+                        Some(n) if n as usize > hermes::ATTACH_MAX_BYTES => Err(too_big(&name)),
+                        _ => h.read_bytes().map_err(|e| format!("Couldn't read {name}: {e}")),
+                    };
+                    s.attach(name, bytes);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => s.attach(String::new(), Err(format!("The file picker didn't open: {e}"))),
+        });
     }
 
     fn set_composer(&mut self, t: String) {
@@ -822,6 +868,12 @@ static BAG: rune::Icon = rune::Icon {
     body: r#"<path d="M3.5 5.5H12.5L11.8 13.5H4.2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M6 7V4.5A2 2 0 0 1 10 4.5V7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
 };
 
+static CLIP: rune::Icon = rune::Icon {
+    name: "hermes-clip",
+    view: 16.0,
+    body: r#"<path d="M10.5 5.5L6.3 9.7A1.2 1.2 0 0 0 8 11.4L12.4 7A2.6 2.6 0 0 0 8.7 3.3L4.3 7.7A4 4 0 0 0 10 13.4L13.5 9.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 static SPARK: rune::Icon = rune::Icon {
     name: "hermes-spark",
     view: 16.0,
@@ -952,15 +1004,20 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool, select:
     let c = &k.c;
     match item {
         // (The bubble alone: `message` lays it out at the right, with its actions.)
-        Item::User { text: t, .. } => memo(format!("u/{chat_key}/{i}"), (t.len(), dark, select), || {
-            col()
-                .max_w(560.0)
-                .shrink()
-                .px(14.0)
-                .py(10.0)
-                .radius(14.0)
-                .fill(c.layer_02)
-                .child(text(t.clone()).font(k.ty.body).color(c.text_base).wrap().wrap_anywhere().selectable(select))
+        Item::User { text: t, files, .. } => memo(format!("u/{chat_key}/{i}"), (t.len(), files.len(), dark, select), || {
+            let mut bubble = col().max_w(560.0).shrink().gap(8.0).px(14.0).py(10.0).radius(14.0).fill(c.layer_02);
+            if !files.is_empty() {
+                let mut r = row().gap(6.0).flex_wrap();
+                for f in files {
+                    let image = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|e| f.to_lowercase().ends_with(e));
+                    r = r.child(file_chip(f, image, None, k));
+                }
+                bubble = bubble.child(r);
+            }
+            if !t.is_empty() {
+                bubble = bubble.child(text(t.clone()).font(k.ty.body).color(c.text_base).wrap().wrap_anywhere().selectable(select));
+            }
+            bubble
         }),
         // Tables keep their columns and scroll sideways when wider than the pane (a phone's
         // above all); code still wraps.
@@ -1391,7 +1448,7 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
 
     let running = chat.is_some_and(|c| c.running);
     let connected = s.h.conn == Conn::Connected;
-    let empty = s.composer.text.trim().is_empty();
+    let empty = s.composer.text.trim().is_empty() && s.attachments.is_empty();
     // One round button, as in OpenCode: an arrow that sends, a square that stops a running turn.
     let action = if running {
         IconButton::new(&STOP).variant(IconButtonVariant::Contrast).label("Stop").help("Stop the reply").on_press(|s: &mut State| s.h.stop()).build(k)
@@ -1431,7 +1488,18 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         })
         .build(k)
         .key("composer");
-    let bar = row().w_full().center_y().gap(8.0).child(model_picker(s, k, layer)).child(el().grow(1.0)).child(action);
+    let clip = IconButton::new(&CLIP)
+        .variant(IconButtonVariant::Ghost)
+        .label("Attach")
+        .help("Attach photos or files")
+        .on_press_tx(|s: &mut State, tx| s.pick_attachments(tx))
+        .build(k)
+        .key("attach");
+    let mut bar = row().w_full().center_y().gap(6.0).child(clip).child(model_picker(s, k, layer)).child(el().grow(1.0));
+    if let Some(m) = chat.and_then(|c| context_meter(c, k)) {
+        bar = bar.child(m);
+    }
+    let bar = bar.child(action);
     let composer = col()
         .w_full()
         .gap(6.0)
@@ -1441,6 +1509,7 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         .radius(14.0)
         .fill(c.layer_01)
         .border(1.0, if s.composer.focused { c.text_faint } else { c.border_base })
+        .children(attachment_chips(s, k))
         // Inset so the text lines up with the model button's label below it.
         .child(col().w_full().pl(2.0).child(editor))
         .child(bar);
@@ -1450,7 +1519,211 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         .h_full()
         .min_h(0.0)
         .child(transcript)
-        .child(row().w_full().justify_center().px(side).pb(16.0).pt(4.0).child(col().w_full().max_w(780.0).children(slash_list(s, k)).child(composer)))
+        .child(
+            row().w_full().justify_center().px(side).pb(16.0).pt(4.0).child(
+                col().w_full().max_w(780.0).gap(6.0).children(chat.and_then(|c| progress(s, &key, c, k))).children(slash_list(s, k)).child(composer),
+            ),
+        )
+        // Files dropped on the chat (desktop) go with the next message.
+        .on_drop_files(|s: &mut State, paths: &[std::path::PathBuf], _| {
+            for p in paths {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let bytes = match std::fs::metadata(p) {
+                    Ok(m) if m.is_dir() => Err(format!("{name} is a folder")),
+                    Ok(m) if m.len() as usize > hermes::ATTACH_MAX_BYTES => Err(too_big(&name)),
+                    _ => std::fs::read(p).map_err(|e| format!("Couldn't read {name}: {e}")),
+                };
+                s.attach(name, bytes);
+            }
+        })
+}
+
+fn too_big(name: &str) -> String { format!("{name} is too big to attach (the limit is {} MB)", hermes::ATTACH_MAX_BYTES / (1024 * 1024)) }
+
+/// `1.2 MB`, `340 KB`.
+fn file_size(n: usize) -> String {
+    if n >= 1024 * 1024 { format!("{:.1} MB", n as f64 / (1024.0 * 1024.0)) } else { format!("{} KB", n.div_ceil(1024)) }
+}
+
+/// A file's name with its icon, as an attachment shows in the composer and in a sent message.
+fn file_chip(name: &str, image: bool, detail: Option<String>, k: &Kit) -> El {
+    let c = &k.c;
+    let mut r = row()
+        .gap(6.0)
+        .center_y()
+        .max_w(260.0)
+        .px(8.0)
+        .py(4.0)
+        .radius(8.0)
+        .fill(c.layer_02)
+        .border(1.0, c.border_base)
+        .child(rune::icon(if image { &rune_kit::glyphs::FILE_IMAGE } else { &rune_kit::glyphs::FILE }, 14.0).color(c.text_muted))
+        .child(text(name.to_owned()).font(k.ty.small).color(c.text_base).truncate().shrink());
+    if let Some(d) = detail {
+        r = r.child(text(d).font(k.ty.small).color(c.text_faint));
+    }
+    r
+}
+
+/// The files picked for the next message, each with a way to take it off.
+fn attachment_chips(s: &State, k: &Kit) -> Option<El> {
+    if s.attachments.is_empty() {
+        return None;
+    }
+    let mut r = row().w_full().gap(6.0).flex_wrap().key("attachments");
+    for (i, a) in s.attachments.iter().enumerate() {
+        let remove = IconButton::new(&rune_kit::glyphs::CLOSE)
+            .variant(IconButtonVariant::Ghost)
+            .label(format!("Remove {}", a.name))
+            .on_press(move |s: &mut State| {
+                if i < s.attachments.len() {
+                    s.attachments.remove(i);
+                }
+            })
+            .build(k);
+        r = r.child(file_chip(&a.name, a.image, Some(file_size(a.data.len())), k).child(remove).key(format!("att/{i}")));
+    }
+    Some(r)
+}
+
+/// How full the chat's context window is, beside the send button.
+fn context_meter(chat: &Chat, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let (used, max, pct) = chat.context?;
+    let color = if pct >= 85 { c.danger.fg } else if pct >= 65 { c.warning.fg } else { c.text_faint };
+    let tokens = |n: u64| if n >= 1000 { format!("{}k", n / 1000) } else { n.to_string() };
+    Some(
+        text(format!("{pct}%"))
+            .font(k.ty.small)
+            .color(color)
+            .help(format!("Context: {} of {} tokens used", tokens(used), tokens(max)))
+            .key("context"),
+    )
+}
+
+/// What the agent is working through, over the composer: its task list and its delegated
+/// workers (with Steer and Stop while they run).
+fn progress(s: &State, key: &str, chat: &Chat, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let active = |t: &&hermes::Todo| t.status == "pending" || t.status == "in_progress";
+    let show_todos = !chat.todos.is_empty() && (chat.running || chat.todos.iter().any(|t| active(&t)));
+    let show_workers = chat.subagents.iter().any(hermes::Subagent::running) || (chat.running && !chat.subagents.is_empty());
+    if !show_todos && !show_workers {
+        return None;
+    }
+    let mut panel = col().w_full().gap(6.0).px(12.0).py(8.0).radius(12.0).fill(c.layer_01).border(1.0, c.border_base).key("progress");
+    if show_todos {
+        let done = chat.todos.iter().filter(|t| t.status == "completed").count();
+        let open = s.todos_open;
+        let current = chat.todos.iter().find(|t| t.status == "in_progress").or_else(|| chat.todos.iter().find(|t| t.status == "pending"));
+        let chevron = if open { &rune_kit::glyphs::CHEVRON_DOWN } else { &rune_kit::glyphs::CHEVRON_RIGHT };
+        let mut head = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(rune::icon(chevron, 12.0).color(c.text_faint))
+            .child(text("Tasks").font(k.ty.ui_medium).color(c.text_base))
+            .child(text(format!("{done} of {}", chat.todos.len())).font(k.ty.small).color(c.text_faint));
+        if !open {
+            if let Some(t) = current {
+                head = head.child(text(t.content.clone()).font(k.ty.small).color(c.text_muted).truncate().shrink().grow(1.0));
+            }
+        }
+        panel = panel.child(head.on_press(|s: &mut State| s.todos_open = !s.todos_open).key("todos-head"));
+        if open {
+            let mut list = col().w_full().gap(4.0).pl(18.0);
+            for t in &chat.todos {
+                let (mark, color) = match t.status.as_str() {
+                    "completed" => (rune::icon(&rune_kit::glyphs::CHECK_SMALL, 14.0).color(c.text_faint), c.text_faint),
+                    "in_progress" => (rune_kit::Spinner::new().build(k), c.text_base),
+                    "cancelled" => (rune::icon(&rune_kit::glyphs::DASH, 14.0).color(c.text_faint), c.text_faint),
+                    _ => (el().size(10.0, 10.0).radius(5.0).border(1.2, c.text_faint), c.text_muted),
+                };
+                let indent = if t.parent.is_some() { 16.0 } else { 0.0 };
+                list = list.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .pl(indent)
+                        .child(row().size(16.0, 16.0).center().child(mark))
+                        .child(text(t.content.clone()).font(k.ty.small).color(color).wrap().shrink().grow(1.0))
+                        .key(format!("todo/{}", t.id)),
+                );
+            }
+            panel = panel.child(col().w_full().max_h(220.0).scroll(ScrollSpec { stick_bottom: false }).child(list).key("todos"));
+        }
+    }
+    if show_workers {
+        let running = chat.subagents.iter().filter(|w| w.running()).count();
+        let title = if running > 0 { format!("Workers · {running} running") } else { "Workers".to_owned() };
+        panel = panel.child(text(title).font(k.ty.ui_medium).color(c.text_base).key("workers-head"));
+        for w in &chat.subagents {
+            panel = panel.child(worker_row(s, key, w, k));
+        }
+    }
+    Some(panel)
+}
+
+/// One delegated worker: what it is doing, and Steer / Stop while it runs.
+fn worker_row(s: &State, chat: &str, w: &hermes::Subagent, k: &Kit) -> El {
+    let c = &k.c;
+    let mark = if w.running() {
+        rune_kit::Spinner::new().build(k)
+    } else if w.status == "completed" {
+        rune::icon(&rune_kit::glyphs::CHECK_SMALL, 14.0).color(c.text_faint)
+    } else {
+        rune::icon(&rune_kit::glyphs::CIRCLE_X, 14.0).color(c.danger.fg)
+    };
+    let goal = if w.goal.is_empty() { "Worker".to_owned() } else { w.goal.clone() };
+    let mut detail = w.last.clone();
+    if !w.running() {
+        let took = w.took.map(|t| format!("{}s", t.round() as u64)).unwrap_or_default();
+        let status = if w.status == "completed" { "Done".to_owned() } else { skill_category(&w.status) };
+        detail = [status, took, detail].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
+    }
+    let mut line = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(row().size(16.0, 16.0).center().child(mark))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(1.0)
+                .child(text(goal).font(k.ty.small).color(c.text_base).truncate())
+                .child(text(if detail.is_empty() { "Starting…".to_owned() } else { detail }).font(k.ty.small).color(c.text_faint).truncate()),
+        );
+    let steering = s.steer.as_ref().is_some_and(|(ch, id)| ch == chat && *id == w.id);
+    if w.running() {
+        let (c1, id1, c2, id2) = (chat.to_owned(), w.id.clone(), chat.to_owned(), w.id.clone());
+        line = line
+            .child(Button::new("Steer").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |s: &mut State| {
+                s.steer = if s.steer.as_ref() == Some(&(c1.clone(), id1.clone())) { None } else { Some((c1.clone(), id1.clone())) };
+                s.steer_edit = TextEdit::new("");
+                s.steer_edit.focused = true;
+            }).build(k))
+            .child(Button::new("Stop").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |s: &mut State| s.h.subagent_stop(&c2, &id2)).build(k));
+    }
+    let mut out = col().w_full().gap(4.0).child(line);
+    if steering && w.running() {
+        out = out.child(
+            TextInput::new(&s.steer_edit)
+                .placeholder("Guidance for this worker, then Enter")
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.steer_edit)
+                .on_submit(|s: &mut State, _| {
+                    let text = s.steer_edit.text.trim().to_owned();
+                    if let (Some((chat, id)), false) = (s.steer.take(), text.is_empty()) {
+                        s.h.subagent_steer(&chat, &id, &text);
+                    }
+                })
+                .build(k)
+                .key("steer"),
+        );
+    }
+    out.key(format!("worker/{}", w.id))
 }
 
 /// The slash completions over the composer: each command and what it does.
@@ -2914,6 +3187,10 @@ fn new_state(net: Net, cfg: Config) -> State {
         market_status: MarketStatus::default(),
         market_collapsed: HashSet::new(),
         confirm_uninstall: None,
+        attachments: Vec::new(),
+        todos_open: false,
+        steer: None,
+        steer_edit: TextEdit::new(""),
         pending_open: None,
         confirm_delete: None,
         list_open: true,

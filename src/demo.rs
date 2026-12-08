@@ -10,7 +10,7 @@ use crate::State;
 use crate::net::Inbound;
 
 pub const SCENES: &[(&str, fn(&mut State))] =
-    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("market", market), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash), ("update", update), ("updating", updating)];
+    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("market", market), ("progress", progress), ("attach", attach), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash), ("update", update), ("updating", updating)];
 
 fn feed(s: &mut State, v: Value) { s.h.on_inbound(Inbound::Frame(v)); }
 
@@ -277,6 +277,36 @@ fn skills(s: &mut State) {
     ]))) });
 }
 
+/// A turn in progress: the agent's task list (open), two workers (one done), context at 72%.
+fn progress(s: &mut State) {
+    exchanges(s);
+    s.h.send("tidy the whole scripts folder".into());
+    event(s, "message.start", "rt-1", json!({}));
+    event(s, "todo.updated", "rt-1", json!({"revision": 3, "todos": [
+        {"id": "1", "content": "List the scripts and what each does", "status": "completed"},
+        {"id": "2", "content": "Make every script start with set -euo pipefail", "status": "in_progress"},
+        {"id": "2a", "content": "backup.sh", "status": "completed", "parent": "2"},
+        {"id": "2b", "content": "rotate-logs.sh", "status": "in_progress", "parent": "2"},
+        {"id": "3", "content": "Run shellcheck on all of them", "status": "pending"},
+    ]}));
+    event(s, "subagent.start", "rt-1", json!({"subagent_id": "sa-1", "goal": "Check rotate-logs.sh with shellcheck", "task_index": 0, "task_count": 2}));
+    event(s, "subagent.tool", "rt-1", json!({"subagent_id": "sa-1", "goal": "Check rotate-logs.sh with shellcheck", "tool_name": "terminal", "text": "shellcheck rotate-logs.sh"}));
+    event(s, "subagent.start", "rt-1", json!({"subagent_id": "sa-2", "goal": "Summarise what deploy.sh does", "task_index": 1, "task_count": 2}));
+    event(s, "subagent.complete", "rt-1", json!({"subagent_id": "sa-2", "goal": "Summarise what deploy.sh does", "status": "completed", "summary": "It rsyncs build/ to the web host", "duration_seconds": 14.2}));
+    event(s, "session.usage", "rt-1", json!({"usage": {"context_used": 92000, "context_max": 128000, "context_percent": 72}}));
+    s.todos_open = true;
+}
+
+/// Two files picked for the next message.
+fn attach(s: &mut State) {
+    exchanges(s);
+    s.attachments = vec![
+        crate::hermes::Attachment::new("rack-photo.jpg", b"\xff\xd8\xff\xe0 fake jpeg".to_vec()),
+        crate::hermes::Attachment::new("disk-report.txt", vec![b'x'; 34_000]),
+    ];
+    s.composer = rune::TextEdit::new("which of these disks should I replace first?");
+}
+
 /// The Hermes Marketplace: featured skills, the official catalog (one installed from the hub,
 /// one installing).
 fn market(s: &mut State) {
@@ -456,13 +486,166 @@ mod tests {
         for (reply, want) in [("[Docs](https://example.com/docs)", "https://example.com/docs"), ("www.example.org", "http://www.example.org")] {
             let mut rt = phone();
             let items = &mut rt.state.h.chats.get_mut("s1").unwrap().items;
-            items.push(crate::hermes::Item::User { text: "link?".into(), row_id: None });
+            items.push(crate::hermes::Item::User { text: "link?".into(), row_id: None, files: Vec::new() });
             items.push(crate::hermes::Item::Assistant { text: reply.into(), streaming: false });
             rt.invalidate();
             settle(&mut rt);
             let ([x, y, _, h], _) = rt.presented("item/s1/6").expect("the reply is on screen");
             tap(&mut rt, (x + 12.0, y + h / 2.0));
             assert_eq!(rt.take_url_requests(), vec![want.to_owned()], "tapping {reply:?}");
+        }
+    }
+
+    /// A scene on a desktop-sized window.
+    fn desktop(scene: fn(&mut State)) -> Runtime<State> {
+        let net = crate::net::Net::start(|_| {});
+        let mut rt = Runtime::new(crate::new_state(net, crate::config::Config::default()), crate::view, (1200.0, 800.0), Env::new(false, 1.0));
+        scene(&mut rt.state);
+        settle(&mut rt);
+        rt
+    }
+
+    /// The calls sent since `from`, as (id, method, params).
+    fn calls(rt: &Runtime<State>, from: usize) -> Vec<(u64, String, Value)> {
+        rt.state.h.sent[from..]
+            .iter()
+            .map(|f| (f["id"].as_u64().unwrap(), f["method"].as_str().unwrap().to_owned(), f["params"].clone()))
+            .collect()
+    }
+
+    fn answer(rt: &mut Runtime<State>, id: u64, result: Value) {
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": id, "result": result})));
+        });
+        settle(rt);
+    }
+
+    #[test]
+    fn attachments_go_up_before_the_message() {
+        let mut rt = desktop(attach);
+        for key in ["attachments", "att/0", "att/1", "attach"] {
+            assert!(rt.find(key).is_some(), "{key} on screen");
+        }
+        assert!(rt.state.attachments[0].image && !rt.state.attachments[1].image, "a JPEG is an image, a text file isn't");
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.send());
+        settle(&mut rt);
+        assert!(rt.state.attachments.is_empty(), "sent with the message");
+        let sent = calls(&rt, from);
+        assert_eq!(sent.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["image.attach_bytes", "file.attach"], "uploads first, no submit yet");
+        assert_eq!(sent[0].2["session_id"], "rt-1");
+        assert_eq!(sent[0].2["filename"], "rack-photo.jpg");
+        assert!(sent[1].2["data_url"].as_str().unwrap().starts_with("data:application/octet-stream;base64,"));
+        let user = rt.state.h.chats["s1"].items.iter().rev().find_map(|i| match i {
+            crate::hermes::Item::User { files, .. } => Some(files.clone()),
+            _ => None,
+        });
+        assert_eq!(user.unwrap(), ["rack-photo.jpg", "disk-report.txt"], "the bubble lists them");
+
+        answer(&mut rt, sent[1].0, json!({"attached": true, "name": "disk-report.txt", "path": "/x", "ref_path": "uploads/disk-report.txt", "ref_text": "@file:uploads/disk-report.txt", "uploaded": true}));
+        assert_eq!(rt.state.h.sent.len(), from + 2, "waits for the image too");
+        answer(&mut rt, sent[0].0, json!({"attached": true, "path": "/img.jpg", "count": 1}));
+        let submit = calls(&rt, from + 2);
+        assert_eq!(submit.len(), 1);
+        assert_eq!(submit[0].1, "prompt.submit");
+        assert_eq!(submit[0].2["text"], "which of these disks should I replace first?\n\n@file:uploads/disk-report.txt");
+    }
+
+    #[test]
+    fn a_failed_upload_fails_the_turn_without_sending() {
+        let mut rt = desktop(attach);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.send());
+        settle(&mut rt);
+        let sent = calls(&rt, from);
+        answer(&mut rt, sent[0].0, json!({"attached": true}));
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": sent[1].0, "error": {"code": 5028, "message": "disk full"}})));
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.h.sent.len(), from + 2, "no prompt.submit");
+        let chat = &rt.state.h.chats["s1"];
+        assert!(!chat.running);
+        assert!(matches!(chat.items.last(), Some(crate::hermes::Item::Error(e)) if e.contains("disk full")));
+    }
+
+    #[test]
+    fn a_new_chat_uploads_once_it_exists() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| {
+            s.open(None);
+            s.attachments = vec![crate::hermes::Attachment::new("a.png", b"\x89PNG\r\n\x1a\n....".to_vec())];
+            s.send();
+        });
+        settle(&mut rt);
+        let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").expect("a session is created")["id"].as_u64().unwrap();
+        let from = rt.state.h.sent.len();
+        answer(&mut rt, create, json!({"session_id": "rt-9", "stored_session_id": "s9", "info": {}}));
+        let sent = calls(&rt, from);
+        assert_eq!(sent.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["image.attach_bytes"]);
+        assert_eq!(sent[0].2["session_id"], "rt-9");
+        answer(&mut rt, sent[0].0, json!({"attached": true}));
+        let submit = calls(&rt, from + 1);
+        assert_eq!(submit[0].1, "prompt.submit");
+        assert_eq!(submit[0].2["text"], "(image attached)", "an image alone still makes a turn");
+    }
+
+    #[test]
+    fn progress_shows_tasks_workers_and_context() {
+        let mut rt = desktop(progress);
+        let chat = &rt.state.h.chats["s1"];
+        assert_eq!(chat.todos.len(), 5);
+        assert_eq!(chat.subagents.len(), 2);
+        assert!(chat.subagents[0].running() && !chat.subagents[1].running());
+        assert_eq!(chat.context, Some((92000, 128000, 72)));
+        for key in ["progress", "todos-head", "todos", "todo/2b", "workers-head", "worker/sa-1", "worker/sa-2", "context"] {
+            assert!(rt.find(key).is_some(), "{key} on screen");
+        }
+        // An older snapshot doesn't replace a newer one.
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "todo.updated", "session_id": "rt-1", "payload": {"revision": 2, "todos": []}}})));
+        });
+        assert_eq!(rt.state.h.chats["s1"].todos.len(), 5);
+        // Folding the list shows the current step in its header.
+        rt.click("todos-head");
+        settle(&mut rt);
+        assert!(!rt.state.todos_open);
+        assert!(rt.find("todos").is_none());
+        // Stop on the running worker.
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.subagent_stop("s1", "sa-1"));
+        let sent = calls(&rt, from);
+        assert_eq!(sent[0].1, "subagent.interrupt");
+        assert_eq!(sent[0].2, json!({"session_id": "rt-1", "subagent_id": "sa-1"}));
+        // The turn ends: the panel goes once no step is left.
+        rt.update(|s, _| {
+            for ev in [
+                json!({"type": "todo.updated", "session_id": "rt-1", "payload": {"revision": 4, "todos": [{"id": "1", "content": "x", "status": "completed"}]}}),
+                json!({"type": "subagent.complete", "session_id": "rt-1", "payload": {"subagent_id": "sa-1", "status": "interrupted"}}),
+                json!({"type": "message.complete", "session_id": "rt-1", "payload": {"text": "Done.", "usage": {"context_used": 64000, "context_max": 128000}}}),
+            ] {
+                s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "method": "event", "params": ev})));
+            }
+        });
+        settle(&mut rt);
+        assert!(rt.find("progress").is_none(), "nothing left to show");
+        assert_eq!(rt.state.h.chats["s1"].context, Some((64000, 128000, 50)));
+        assert_eq!(rt.state.h.chats["s1"].subagents[0].status, "interrupted");
+    }
+
+    #[test]
+    fn the_phone_composer_fits_attach_progress_and_context() {
+        for scene in [progress as fn(&mut State), attach] {
+            let net = crate::net::Net::start(|_| {});
+            let mut rt = Runtime::new(crate::new_state(net, crate::config::Config::default()), crate::view, (393.0, 873.0), Env::new(true, 2.75));
+            rt.set_touch_controls(true);
+            scene(&mut rt.state);
+            rt.state.list_open = false;
+            settle(&mut rt);
+            for key in ["attach", "composer"] {
+                let (x, _) = rt.find(key).unwrap_or_else(|| panic!("{key} on the phone"));
+                assert!((0.0..393.0).contains(&x), "{key} inside the screen");
+            }
         }
     }
 
