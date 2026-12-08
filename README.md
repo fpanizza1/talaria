@@ -66,7 +66,7 @@ Builds the release exe and wraps it with Inno Setup 6 (`winget install JRSoftwar
 `windows/talaria.iss`). The installer needs no admin rights: it installs for the current user under
 `%LOCALAPPDATA%\Programs\Talaria`, adds a Start menu entry (a desktop shortcut is optional) and an
 uninstaller, and upgrades an earlier install in place. Uninstalling leaves the settings in
-`%APPDATA%	alaria`.
+`%APPDATA%\talaria`.
 
 ## Android
 
