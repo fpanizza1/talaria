@@ -262,6 +262,17 @@ enum Pending {
     SkillList,
     /// `PUT /api/skills/toggle`, and the state it switched from (restored on a refusal).
     SkillToggle { name: String, was: bool },
+    /// `GET /api/skills/hub/official`: the whole official catalog.
+    MarketOfficial,
+    /// `GET /api/skills/hub/sources`: featured skills and what the hub installed.
+    MarketSources,
+    /// `GET /api/skills/hub/search` for this query.
+    MarketSearch(String),
+    /// `POST /api/skills/hub/install` (or `uninstall`) of a skill, by hub identifier.
+    MarketStart(String),
+    /// `GET /api/actions/<action>/status` of that skill's install (or uninstall), and how many
+    /// polls it has had.
+    MarketPoll { ident: String, action: String, polls: u32 },
     /// `POST /api/plugins/talaria/register`.
     PushRegister,
     /// `complete.slash` for this composer text.
@@ -336,6 +347,68 @@ pub struct Skills {
     pub busy: Vec<String>,
 }
 
+/// A skill on the Hermes Marketplace (the backend's skills hub): one of the official catalog's,
+/// or a search hit from a community source.
+#[derive(Clone)]
+pub struct HubSkill {
+    pub name: String,
+    pub description: String,
+    /// `official`, `clawhub`, `skills-sh`, `github`, …
+    pub source: String,
+    /// What installs it, e.g. `official/security/1password`.
+    pub identifier: String,
+    /// `builtin`, `trusted` or `community`.
+    pub trust: String,
+    /// The official catalog's category (empty for search hits).
+    pub category: String,
+    /// The official catalog says it is installed.
+    pub installed: bool,
+}
+
+/// A marketplace install or uninstall running on the backend.
+pub struct MarketJob {
+    /// The skill's hub identifier.
+    pub ident: String,
+    pub name: String,
+    pub install: bool,
+}
+
+#[derive(Default)]
+pub struct Market {
+    pub official: Vec<HubSkill>,
+    pub featured: Vec<HubSkill>,
+    /// Hub-installed skills: identifier → installed name (the backend's hub lock file).
+    pub installed: HashMap<String, String>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// The query `results` answer, and whether a newer one is on the wire.
+    pub query: String,
+    pub results: Vec<HubSkill>,
+    pub searching: bool,
+    pub search_error: Option<String>,
+    /// Sources that didn't answer the search in time.
+    pub timed_out: Vec<String>,
+    pub jobs: Vec<MarketJob>,
+}
+
+impl Market {
+    /// Whether a skill from the hub is installed (a ClawHub search hit answers to `clawhub/<slug>`).
+    pub fn is_installed(&self, x: &HubSkill) -> bool {
+        x.installed || self.installed_name(x).is_some()
+    }
+
+    /// The name a hub-installed skill has on the backend (what uninstalls it).
+    pub fn installed_name(&self, x: &HubSkill) -> Option<&str> {
+        self.installed
+            .get(&x.identifier)
+            .or_else(|| (x.source == "clawhub").then(|| self.installed.get(&format!("clawhub/{}", x.identifier))).flatten())
+            .map(String::as_str)
+    }
+
+    pub fn job(&self, ident: &str) -> Option<&MarketJob> { self.jobs.iter().find(|j| j.ident == ident) }
+}
+
 pub struct Hermes {
     net: Net,
     next_id: u64,
@@ -366,6 +439,7 @@ pub struct Hermes {
     pub searching: bool,
     pub cron: Cron,
     pub skills: Skills,
+    pub market: Market,
     pub models: Models,
     /// The model picked for the next new chat, before it exists.
     pub draft_model: Option<(String, String)>,
@@ -379,6 +453,8 @@ pub struct Hermes {
     pub forking: bool,
     /// A popup to show over the chat: title, detail, whether it is an error (a fork's outcome).
     pub flash: Option<(String, String, bool)>,
+    /// The popup is about a skill from the marketplace (not a fork), for its icon.
+    pub flash_market: bool,
     /// This install's push registration (Android), sent to the backend's talaria plugin on every
     /// connect so Hermes can notify this phone.
     push: Option<PushRegistration>,
@@ -447,6 +523,7 @@ impl Hermes {
             searching: false,
             cron: Cron::default(),
             skills: Skills::default(),
+            market: Market::default(),
             models: Models::default(),
             draft_model: None,
             notices: Vec::new(),
@@ -454,6 +531,7 @@ impl Hermes {
             open_request: None,
             forking: false,
             flash: None,
+            flash_market: false,
             push: None,
             push_state: PushState::Unknown,
             slash: Slash::default(),
@@ -953,6 +1031,90 @@ impl Hermes {
         }
     }
 
+    // ------------------------------------------------------------ marketplace
+
+    /// Loads the official catalog and the featured skills (and the installed list, to tell what
+    /// is already there).
+    pub fn market_refresh(&mut self) {
+        if self.conn != Conn::Connected || self.market.loading {
+            return;
+        }
+        self.market.loading = true;
+        self.http("GET", "/api/skills/hub/official".into(), None, Pending::MarketOfficial, None);
+        self.http("GET", "/api/skills/hub/sources".into(), None, Pending::MarketSources, None);
+        if !self.skills.loaded {
+            self.skills_refresh();
+        }
+    }
+
+    /// Searches every hub source (debounced; the newest query wins). Under two characters clears.
+    pub fn market_search(&mut self, query: &str) {
+        let q = query.trim().to_owned();
+        if q.chars().count() < 2 || self.conn != Conn::Connected {
+            self.market.query.clear();
+            self.market.results.clear();
+            self.market.searching = false;
+            self.market.search_error = None;
+            self.market.timed_out.clear();
+            return;
+        }
+        let mut url = url::Url::parse("http://x/api/skills/hub/search").unwrap();
+        url.query_pairs_mut().append_pair("q", &q).append_pair("limit", "40");
+        let path = format!("{}?{}", url.path(), url.query().unwrap_or(""));
+        self.market.searching = true;
+        self.http("GET", path, None, Pending::MarketSearch(q), Some(std::time::Duration::from_millis(500)));
+    }
+
+    /// Installs a skill from the hub. The backend runs `hermes skills install` (with its security
+    /// scan) in the background; its status is polled until it ends.
+    pub fn market_install(&mut self, x: &HubSkill) {
+        if self.conn != Conn::Connected || self.market.job(&x.identifier).is_some() {
+            return;
+        }
+        self.market.jobs.push(MarketJob { ident: x.identifier.clone(), name: x.name.clone(), install: true });
+        self.http("POST", "/api/skills/hub/install".into(), Some(json!({"identifier": x.identifier})), Pending::MarketStart(x.identifier.clone()), None);
+    }
+
+    /// Uninstalls a hub-installed skill, by the name it has on the backend.
+    pub fn market_uninstall(&mut self, x: &HubSkill) {
+        if self.conn != Conn::Connected || self.market.job(&x.identifier).is_some() {
+            return;
+        }
+        let name = self.market.installed_name(x).unwrap_or(&x.name).to_owned();
+        self.market.jobs.push(MarketJob { ident: x.identifier.clone(), name: name.clone(), install: false });
+        self.http("POST", "/api/skills/hub/uninstall".into(), Some(json!({"name": name})), Pending::MarketStart(x.identifier.clone()), None);
+    }
+
+    fn market_poll(&mut self, ident: String, action: String, polls: u32) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let path = format!("/api/actions/{}/status?lines=20", url::form_urlencoded::byte_serialize(action.as_bytes()).collect::<String>());
+        self.pending.insert(id, Pending::MarketPoll { ident, action, polls });
+        let wait = if polls < 5 { 800 } else { 2000 };
+        self.net.http_after(id, "GET", path, std::time::Duration::from_millis(wait));
+    }
+
+    /// An install or uninstall ended: say how, and reload what it changed.
+    fn market_done(&mut self, ident: &str, error: Option<String>) {
+        let Some(i) = self.market.jobs.iter().position(|j| j.ident == ident) else { return };
+        let job = self.market.jobs.remove(i);
+        // A popup, not the sidebar's banner: it shows over the page on a phone too.
+        self.flash_market = true;
+        self.flash = Some(match error {
+            Some(e) => (format!("Couldn't {} {}", if job.install { "install" } else { "uninstall" }, job.name), e, true),
+            None if job.install => (format!("Installed {}", job.name), "Hermes offers it in new chats.".into(), false),
+            None => (format!("Uninstalled {}", job.name), String::new(), false),
+        });
+        self.market.loading = false;
+        self.market_refresh();
+        self.skills.loading = false;
+        self.skills_refresh();
+        let q = self.market.query.clone();
+        if !q.is_empty() {
+            self.market_search(&q);
+        }
+    }
+
     /// Moves a session to the top: it is now the most recently active.
     /// Something happened in this chat (a message sent, a turn started or finished): it's the most recent.
     fn bump(&mut self, id: &str) {
@@ -1049,6 +1211,10 @@ impl Hermes {
                 self.cron.busy.clear();
                 self.skills.loading = false;
                 self.skills.busy.clear();
+                self.market.loading = false;
+                self.market.searching = false;
+                // Their polls were dropped with the old connection; the next listing shows how they ended.
+                self.market.jobs.clear();
                 self.searching = false;
                 self.forking = false;
                 for chat in self.chats.values_mut() {
@@ -1070,6 +1236,9 @@ impl Hermes {
                 }
                 if self.skills.loaded {
                     self.skills_refresh();
+                }
+                if self.market.loaded {
+                    self.market_refresh();
                 }
             }
             Inbound::Disconnected { reason, retry_in } => {
@@ -1347,6 +1516,58 @@ impl Hermes {
                     }
                 }
             }
+            Pending::MarketOfficial => {
+                self.market.loading = false;
+                self.market.loaded = true;
+                match r.get("skills").and_then(Value::as_array) {
+                    Some(a) => {
+                        self.market.error = None;
+                        let mut list: Vec<HubSkill> = a.iter().filter_map(hub_skill).collect();
+                        list.sort_by(|a, b| (&a.category, &a.name).cmp(&(&b.category, &b.name)));
+                        self.market.official = list;
+                    }
+                    None => self.market.error = Some("The backend sent no skill catalog".into()),
+                }
+            }
+            Pending::MarketSources => {
+                self.market.featured = r.get("featured").and_then(Value::as_array).map(|a| a.iter().filter_map(hub_skill).collect()).unwrap_or_default();
+                if let Some(m) = r.get("installed") {
+                    self.market.installed = installed_map(m);
+                }
+            }
+            Pending::MarketSearch(q) => {
+                self.market.searching = false;
+                self.market.search_error = None;
+                self.market.query = q;
+                self.market.results = r.get("results").and_then(Value::as_array).map(|a| a.iter().filter_map(hub_skill).collect()).unwrap_or_default();
+                self.market.timed_out = r.get("timed_out").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+                if let Some(m) = r.get("installed") {
+                    self.market.installed = installed_map(m);
+                }
+            }
+            Pending::MarketStart(ident) => match r.get("name").and_then(Value::as_str) {
+                Some(action) => self.market_poll(ident, action.to_owned(), 0),
+                None => self.market_done(&ident, Some("the backend didn't start it".into())),
+            },
+            Pending::MarketPoll { ident, action, polls } => {
+                if r.get("running").and_then(Value::as_bool) == Some(true) {
+                    // A skill install is a download and a scan: ten minutes is far past stuck.
+                    if polls < 300 {
+                        self.market_poll(ident, action, polls + 1);
+                    } else {
+                        self.market_done(&ident, Some("it is still running on the backend".into()));
+                    }
+                } else {
+                    match r.get("exit_code").and_then(Value::as_i64) {
+                        Some(0) | None => self.market_done(&ident, None),
+                        Some(code) => {
+                            let lines: Vec<&str> = r.get("lines").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                            let why = lines.iter().rev().map(|l| l.trim()).find(|l| !l.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("exit code {code}"));
+                            self.market_done(&ident, Some(why));
+                        }
+                    }
+                }
+            }
             Pending::Undo { chat, remaining } => {
                 let removed = r.get("removed").and_then(Value::as_u64).unwrap_or(0);
                 let rt = self.chats.get(&chat).and_then(|c| c.runtime_id.clone());
@@ -1516,6 +1737,22 @@ impl Hermes {
                 self.skill_restore(&name, was);
                 self.toast(format!("Couldn't change {name}: {msg}"), true);
             }
+            Pending::MarketOfficial => {
+                self.market.loading = false;
+                self.market.loaded = true;
+                self.market.error = Some(if msg.starts_with("HTTP 404") { "This Hermes has no skills hub: update it to 1.0 or later".into() } else { msg });
+            }
+            Pending::MarketSources => {}
+            Pending::MarketSearch(q) => {
+                self.market.searching = false;
+                self.market.query = q;
+                self.market.results.clear();
+                self.market.search_error = Some(msg);
+            }
+            Pending::MarketStart(ident) => self.market_done(&ident, Some(msg)),
+            // A dropped poll: try again (the action keeps running on the backend).
+            Pending::MarketPoll { ident, action, polls } if polls < 300 => self.market_poll(ident, action, polls + 5),
+            Pending::MarketPoll { ident, .. } => self.market_done(&ident, Some(msg)),
             Pending::SlashComplete(text) => {
                 if text == self.slash.want {
                     self.slash.items.clear();
@@ -1854,6 +2091,27 @@ fn skill(j: &Value) -> Option<Skill> {
         provenance: str_of(j, "provenance"),
         usage: j.get("usage").and_then(Value::as_u64).unwrap_or(0),
     })
+}
+
+fn hub_skill(j: &Value) -> Option<HubSkill> {
+    let name = j.get("name")?.as_str()?.to_owned();
+    let identifier = j.get("identifier").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&name).to_owned();
+    Some(HubSkill {
+        name,
+        description: str_of(j, "description"),
+        source: str_of(j, "source"),
+        identifier,
+        trust: str_of(j, "trust_level"),
+        category: str_of(j, "category"),
+        installed: j.get("installed").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+/// The hub lock's `{identifier: {name, …}}` as identifier → installed name.
+fn installed_map(j: &Value) -> HashMap<String, String> {
+    j.as_object()
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.get("name").and_then(Value::as_str).unwrap_or(k).to_owned())).collect())
+        .unwrap_or_default()
 }
 
 fn first_line(s: &str) -> String {

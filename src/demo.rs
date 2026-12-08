@@ -10,7 +10,7 @@ use crate::State;
 use crate::net::Inbound;
 
 pub const SCENES: &[(&str, fn(&mut State))] =
-    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash), ("update", update), ("updating", updating)];
+    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("market", market), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash), ("update", update), ("updating", updating)];
 
 fn feed(s: &mut State, v: Value) { s.h.on_inbound(Inbound::Frame(v)); }
 
@@ -277,6 +277,32 @@ fn skills(s: &mut State) {
     ]))) });
 }
 
+/// The Hermes Marketplace: featured skills, the official catalog (one installed from the hub,
+/// one installing).
+fn market(s: &mut State) {
+    skills(s);
+    s.open_market();
+    let sources = s.h.last_id(); // GET /api/skills/hub/sources
+    let official = sources - 1; // GET /api/skills/hub/official
+    let hub = |name: &str, desc: &str, ident: &str, source: &str, trust: &str, cat: &str, installed: bool| {
+        json!({"name": name, "description": desc, "identifier": ident, "source": source, "trust_level": trust, "repo": null, "tags": [], "category": cat, "installed": installed})
+    };
+    s.h.on_inbound(Inbound::Http { id: official, result: Some(Ok(json!({"skills": [
+        hub("1password", "Read secrets from 1Password vaults with the op CLI, without pasting them into chat.", "official/security/1password", "official", "builtin", "security", false),
+        hub("bitwarden", "Look up logins and notes in a Bitwarden vault.", "official/security/bitwarden", "official", "builtin", "security", false),
+        hub("email-inbox-triage", "Sort unread mail into act / read / archive and draft replies.", "official/email/email-inbox-triage", "official", "builtin", "email", true),
+        hub("home-assistant", "Control lights, scenes and sensors through Home Assistant.", "official/smart-home/home-assistant", "official", "builtin", "smart-home", false),
+        hub("lambda-labs", "Rent GPUs on Lambda Labs and run training jobs there.", "official/mlops/lambda-labs", "official", "builtin", "mlops", false),
+        hub("modal", "Run Python functions and batch jobs on Modal.", "official/mlops/modal", "official", "builtin", "mlops", false),
+    ]}))) });
+    s.h.on_inbound(Inbound::Http { id: sources, result: Some(Ok(json!({"sources": [], "index_available": true, "featured": [
+        hub("home-assistant", "Control lights, scenes and sensors through Home Assistant.", "official/smart-home/home-assistant", "official", "builtin", "smart-home", false),
+        hub("youtube-digest", "Summarise a YouTube video or a whole channel's week of uploads.", "skills-sh/acme/youtube-digest", "skills-sh", "community", "", false),
+    ], "installed": {"official/email/email-inbox-triage": {"name": "email-inbox-triage", "trust_level": "builtin", "scan_verdict": "safe"}}}))) });
+    let x = s.h.market.official.iter().find(|x| x.name == "1password").unwrap().clone();
+    s.h.market_install(&x);
+}
+
 fn models(s: &mut State) {
     demo(s);
     s.model_menu = true;
@@ -437,6 +463,92 @@ mod tests {
             let ([x, y, _, h], _) = rt.presented("item/s1/6").expect("the reply is on screen");
             tap(&mut rt, (x + 12.0, y + h / 2.0));
             assert_eq!(rt.take_url_requests(), vec![want.to_owned()], "tapping {reply:?}");
+        }
+    }
+
+    /// The marketplace scene on a phone or a desktop window.
+    fn market_rt(size: (f32, f32), touch: bool) -> Runtime<State> {
+        let net = crate::net::Net::start(|_| {});
+        let mut rt = Runtime::new(crate::new_state(net, crate::config::Config::default()), crate::view, size, Env::new(touch, if touch { 2.75 } else { 1.0 }));
+        rt.set_touch_controls(touch);
+        market(&mut rt.state);
+        settle(&mut rt);
+        rt
+    }
+
+    fn http(rt: &mut Runtime<State>, id: u64, v: Value) {
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Http { id, result: Some(Ok(v)) });
+        });
+        settle(rt);
+    }
+
+    #[test]
+    fn market_shows_featured_and_the_catalog_by_category() {
+        for (size, touch) in [((393.0, 873.0), true), ((1200.0, 800.0), false)] {
+            let rt = market_rt(size, touch);
+            assert!(rt.state.page == crate::Page::Market);
+            for key in ["market-filter", "head/Featured", "mgroup/Security", "hub/official/security/bitwarden", "hub/skills-sh/acme/youtube-digest"] {
+                assert!(rt.find(key).is_some(), "{key} on screen at {size:?}");
+            }
+            let m = &rt.state.h.market;
+            let by = |n: &str| m.official.iter().find(|x| x.name == n).unwrap();
+            assert!(m.is_installed(by("email-inbox-triage")), "the hub lock marks it installed");
+            assert!(!m.is_installed(by("bitwarden")));
+        }
+    }
+
+    #[test]
+    fn market_install_polls_until_it_finishes() {
+        let mut rt = market_rt((1200.0, 800.0), false);
+        let ident = "official/security/1password";
+        assert!(rt.state.h.market.job(ident).is_some(), "the scene's install is running");
+        let start = rt.state.h.last_id(); // POST /api/skills/hub/install
+        http(&mut rt, start, json!({"ok": true, "pid": 42, "name": "skills-install-1password-1a2b3c4d"}));
+        let poll = rt.state.h.last_id();
+        assert!(poll > start, "a status poll is on the wire");
+        http(&mut rt, poll, json!({"name": "skills-install-1password-1a2b3c4d", "running": true, "exit_code": null, "lines": ["Fetching…"]}));
+        let poll2 = rt.state.h.last_id();
+        assert!(poll2 > poll, "still running: polled again");
+        assert!(rt.state.h.market.job(ident).is_some());
+        http(&mut rt, poll2, json!({"running": false, "exit_code": 0, "lines": ["Installed 1password"]}));
+        assert!(rt.state.h.market.job(ident).is_none(), "done");
+        let p = rt.state.popup.as_ref().expect("a popup says so");
+        assert_eq!(p.title, "Installed 1password");
+        assert!(rt.state.h.market.loading, "the catalog reloads");
+    }
+
+    #[test]
+    fn market_install_failure_says_why() {
+        let mut rt = market_rt((1200.0, 800.0), false);
+        let start = rt.state.h.last_id();
+        http(&mut rt, start, json!({"ok": true, "pid": 42, "name": "skills-install-1password-1a2b3c4d"}));
+        let poll = rt.state.h.last_id();
+        http(&mut rt, poll, json!({"running": false, "exit_code": 1, "lines": ["Scanning…", "Blocked: the security scan found a dangerous pattern", ""]}));
+        assert!(rt.state.h.market.jobs.is_empty());
+        let p = rt.state.popup.as_ref().expect("a popup");
+        assert_eq!(p.title, "Couldn't install 1password");
+        assert_eq!(p.detail, "Blocked: the security scan found a dangerous pattern");
+    }
+
+    #[test]
+    fn market_search_lists_community_hits_and_marks_installed() {
+        let mut rt = market_rt((1200.0, 800.0), false);
+        rt.update(|s, _| {
+            s.market_filter = rune::TextEdit::new("notion");
+            s.h.market_search("notion");
+        });
+        let id = rt.state.h.last_id();
+        http(&mut rt, id, json!({"results": [
+            {"name": "notion-sync", "description": "Sync pages", "identifier": "notion-sync", "source": "clawhub", "trust_level": "community", "repo": null, "tags": []},
+            {"name": "notion-db", "description": "Query databases", "identifier": "skills-sh/x/notion-db", "source": "skills-sh", "trust_level": "community", "repo": null, "tags": []},
+        ], "source_counts": {}, "timed_out": ["github"], "installed": {"clawhub/notion-sync": {"name": "notion-sync"}}}));
+        let m = &rt.state.h.market;
+        assert_eq!(m.results.len(), 2);
+        assert_eq!(m.installed_name(&m.results[0]), Some("notion-sync"), "a ClawHub hit answers to clawhub/<slug>");
+        assert!(!m.is_installed(&m.results[1]));
+        for key in ["head/Community", "hub/notion-sync", "hub/skills-sh/x/notion-db", "market-timeouts"] {
+            assert!(rt.find(key).is_some(), "{key} on screen");
         }
     }
 }

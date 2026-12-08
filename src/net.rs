@@ -164,6 +164,16 @@ impl Net {
             (*deliver)(Inbound::Http { id, result: Some(result) });
         });
     }
+
+    /// A REST call made after `wait`, never dropped (polling a background action's status).
+    pub fn http_after(&self, id: u64, method: &'static str, path: String, wait: Duration) {
+        let (deliver, http) = (self.deliver.clone(), self.http.clone());
+        let _ = std::thread::Builder::new().name("hermes-http".into()).spawn(move || {
+            std::thread::sleep(wait);
+            let result = http.request(method, &path, None);
+            (*deliver)(Inbound::Http { id, result: Some(result) });
+        });
+    }
 }
 
 /// REST calls with the connection's credential: the session token as `X-Hermes-Session-Token`,

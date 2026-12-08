@@ -91,6 +91,13 @@ pub(crate) struct State {
     skill_status: SkillStatus,
     /// Skill groups folded shut, by title.
     skill_collapsed: HashSet<String>,
+    /// The Hermes Marketplace page's search field, which filters and which skills it shows.
+    market_filter: TextEdit,
+    market_status: MarketStatus,
+    /// Marketplace categories folded shut, by title.
+    market_collapsed: HashSet<String>,
+    /// The marketplace skill whose Uninstall asks to be pressed again (by identifier).
+    confirm_uninstall: Option<String>,
     /// A tapped notification: open it once a newer listing (past this `list_seq`) arrives.
     pending_open: Option<(PendingOpen, u64)>,
     /// The scheduled task whose Delete asks to be pressed again.
@@ -126,12 +133,12 @@ pub(crate) struct State {
 }
 
 /// A short-lived note floating over the chat, where it shows on a phone too (the sidebar's
-/// banner is off screen there): a fork's outcome.
+/// banner is off screen there): a fork's outcome, or a marketplace install's.
 struct Popup {
     id: u64,
     title: String,
     detail: String,
-    error: bool,
+    icon: &'static rune::Icon,
 }
 
 /// How long a popup stays.
@@ -146,6 +153,7 @@ pub(crate) enum Page {
     Settings,
     Cron,
     Skills,
+    Market,
 }
 
 #[derive(Default)]
@@ -341,7 +349,12 @@ impl State {
         let changed = self.h.on_inbound(ev);
         if let Some((title, detail, error)) = self.h.flash.take() {
             self.popups += 1;
-            self.popup = Some(Popup { id: self.popups, title, detail, error });
+            let icon = match (error, std::mem::take(&mut self.h.flash_market)) {
+                (true, _) => &rune_kit::glyphs::WARNING,
+                (false, true) => &rune_kit::glyphs::CIRCLE_CHECK,
+                (false, false) => &FORK,
+            };
+            self.popup = Some(Popup { id: self.popups, title, detail, icon });
             self.popup_timer = Some(self.popups);
         }
         if let Some(t) = self.h.prefill.take() {
@@ -481,6 +494,15 @@ impl State {
         self.page = Page::Skills;
         self.list_open = false;
         self.h.skills_refresh();
+    }
+
+    pub(crate) fn open_market(&mut self) {
+        self.page = Page::Market;
+        self.list_open = false;
+        self.confirm_uninstall = None;
+        if !self.h.market.loaded {
+            self.h.market_refresh();
+        }
     }
 }
 
@@ -693,6 +715,13 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .on_select(|s: &mut State, _| s.open_skills())
         .build(k)
         .key("skills");
+    let market = SidebarRow::new("Hermes Marketplace")
+        .icon(&BAG)
+        .height(SHORT_ROW)
+        .selected(s.page == Page::Market)
+        .on_select(|s: &mut State, _| s.open_market())
+        .build(k)
+        .key("market");
     let filter = TextInput::new(&s.filter)
         .placeholder("Search chats")
         .width(None)
@@ -744,6 +773,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .header(new_chat)
         .header(scheduled)
         .header(skills)
+        .header(market)
         .header(filter)
         .header(group)
         .row_height(ROW);
@@ -784,6 +814,12 @@ static GEAR: rune::Icon = rune::Icon {
     name: "hermes-gear",
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M6.9 2.5H9.1L9.5 4.1L10.8 4.8L12.4 4.3L13.5 6.2L12.3 7.3V8.7L13.5 9.8L12.4 11.7L10.8 11.2L9.5 11.9L9.1 13.5H6.9L6.5 11.9L5.2 11.2L3.6 11.7L2.5 9.8L3.7 8.7V7.3L2.5 6.2L3.6 4.3L5.2 4.8L6.5 4.1Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
+};
+
+static BAG: rune::Icon = rune::Icon {
+    name: "hermes-bag",
+    view: 16.0,
+    body: r#"<path d="M3.5 5.5H12.5L11.8 13.5H4.2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M6 7V4.5A2 2 0 0 1 10 4.5V7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
 };
 
 static SPARK: rune::Icon = rune::Icon {
@@ -1978,6 +2014,294 @@ fn skill_card(s: &State, x: &hermes::Skill, k: &Kit) -> El {
     card
 }
 
+// ------------------------------------------------------------------------------------ marketplace
+
+/// Which skills the Hermes Marketplace page shows.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub(crate) enum MarketStatus {
+    #[default]
+    All,
+    Available,
+    Installed,
+}
+
+/// A hub source id as the backend labels it.
+fn market_source(id: &str) -> String {
+    match id {
+        "official" => "Official".into(),
+        "hermes-index" => "Hermes Index".into(),
+        "skills-sh" => "skills.sh".into(),
+        "well-known" => "Well-Known".into(),
+        "github" => "GitHub".into(),
+        "clawhub" => "ClawHub".into(),
+        "lobehub" => "LobeHub".into(),
+        "browse-sh" => "browse.sh".into(),
+        "" => String::new(),
+        other => skill_category(other),
+    }
+}
+
+/// How well a marketplace skill matches the search (`None`: not at all), as [`skill_score`].
+fn market_score(x: &hermes::HubSkill, words: &[String]) -> Option<u32> {
+    let (name, cat, desc) = (x.name.to_lowercase(), x.category.to_lowercase(), x.description.to_lowercase());
+    let mut score = 0;
+    for w in words {
+        score += if name.starts_with(w.as_str()) {
+            8
+        } else if name.contains(w.as_str()) {
+            6
+        } else if cat.contains(w.as_str()) {
+            3
+        } else if desc.contains(w.as_str()) {
+            1
+        } else {
+            return None;
+        };
+    }
+    Some(score)
+}
+
+/// Whether a marketplace skill is on the backend: installed from the hub, or a skill of that
+/// name is there already (skills install by name, so it can't be added beside it).
+fn market_installed(s: &State, x: &hermes::HubSkill) -> bool {
+    s.h.market.is_installed(x) || s.h.skills.list.iter().any(|y| y.name == x.name)
+}
+
+fn market_page(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let m = &s.h.market;
+    let side = if s.narrow.get() { 12.0 } else { 24.0 };
+    let mut body = col().w_full().max_w(980.0).gap(12.0).px(side).py(20.0);
+
+    let blurb = if m.official.is_empty() {
+        "Skills to add to Hermes: the official catalog and community skills from the Skills Hub.".to_owned()
+    } else {
+        format!(
+            "{} skills in the official catalog; search to find community ones too. Hermes checks each skill before it installs, and offers it in new chats.",
+            m.official.len()
+        )
+    };
+    body = body.child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(text(blurb).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().wrap())
+            .child(Button::new("Refresh").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut State| {
+                s.h.market_refresh();
+                let q = s.market_filter.text.clone();
+                s.h.market_search(&q);
+            }).build(k))
+            .key("market-head"),
+    );
+    body = body.child(
+        TextInput::new(&s.market_filter)
+            .placeholder("Search the marketplace")
+            .width(None)
+            .leading_icon(&rune_kit::glyphs::SEARCH)
+            .clear_button()
+            .on_edit(|s: &mut State| &mut s.market_filter)
+            .on_change(|s: &mut State, _| {
+                let q = s.market_filter.text.clone();
+                s.h.market_search(&q);
+            })
+            .build(k)
+            .key("market-filter"),
+    );
+    let status = SegmentedControl::new(&["All", "Not installed", "Installed"], Some(s.market_status as usize))
+        .label("Show")
+        .on_pick(|s: &mut State, i, _| s.market_status = [MarketStatus::All, MarketStatus::Available, MarketStatus::Installed][i.min(2)])
+        .build(k);
+    body = body.child(row().gap(6.0).center_y().child(text("Show").font(k.ty.small).color(c.text_faint)).child(status).key("market-controls"));
+    if let Some(e) = &m.error {
+        body = body.child(text(e.clone()).font(k.ty.small).color(c.danger.fg).wrap().selectable(true).key("market-error"));
+    }
+    if !m.loaded {
+        body = body.child(row().w_full().center().py(40.0).child(rune_kit::Spinner::new().build(k)).key("market-loading"));
+    }
+
+    let keep = |x: &hermes::HubSkill| match s.market_status {
+        MarketStatus::All => true,
+        MarketStatus::Available => !market_installed(s, x),
+        MarketStatus::Installed => market_installed(s, x),
+    };
+    let grid = |key: String, skills: &[&hermes::HubSkill], show_category: bool| {
+        let mut g = col().w_full().auto_fill_columns(260.0).gap(10.0);
+        for x in skills {
+            g = g.child(market_card(s, x, show_category, k).key(format!("hub/{}", x.identifier)));
+        }
+        g.key(key)
+    };
+    let heading = |title: &str, note: String| {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .pt(8.0)
+            .child(text(title.to_owned()).font(k.ty.ui_medium).color(c.text_base).shrink().truncate())
+            .child(text(note).font(k.ty.small).color(c.text_faint))
+            .key(format!("head/{title}"))
+    };
+
+    let words: Vec<String> = s.market_filter.text.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    let searching = s.market_filter.text.trim().chars().count() >= 2;
+    if searching {
+        // The official catalog's matches, best first, then the hub's other sources.
+        let mut official: Vec<(u32, &hermes::HubSkill)> = m.official.iter().filter(|x| keep(x)).filter_map(|x| market_score(x, &words).map(|sc| (sc, x))).collect();
+        official.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        let official: Vec<&hermes::HubSkill> = official.into_iter().map(|(_, x)| x).collect();
+        if !official.is_empty() {
+            body = body.child(heading("Official catalog", format!("{}", official.len())));
+            body = body.child(grid("grid/official".into(), &official, true));
+        }
+        let community: Vec<&hermes::HubSkill> =
+            m.results.iter().filter(|x| !m.official.iter().any(|o| o.identifier == x.identifier)).filter(|x| keep(x)).collect();
+        let note = if m.searching { "Searching…".to_owned() } else { format!("{}", community.len()) };
+        body = body.child(heading("Community", note));
+        if let Some(e) = &m.search_error {
+            body = body.child(text(format!("Search failed: {e}")).font(k.ty.small).color(c.danger.fg).wrap().key("market-search-error"));
+        } else if m.searching && community.is_empty() {
+            body = body.child(row().w_full().center().py(20.0).child(rune_kit::Spinner::new().build(k)).key("market-searching"));
+        } else if community.is_empty() {
+            body = body.child(text("No community skills match").font(k.ty.small).color(c.text_faint).px(4.0).key("market-none"));
+        } else {
+            body = body.child(grid("grid/community".into(), &community, true));
+        }
+        if !m.timed_out.is_empty() && !m.searching {
+            let names: Vec<String> = m.timed_out.iter().map(|t| market_source(t)).collect();
+            body = body.child(text(format!("No answer in time from {}", names.join(", "))).font(k.ty.small).color(c.text_faint).wrap().key("market-timeouts"));
+        }
+    } else if m.loaded {
+        let featured: Vec<&hermes::HubSkill> = m.featured.iter().filter(|x| keep(x)).collect();
+        if !featured.is_empty() {
+            body = body.child(heading("Featured", String::new()));
+            body = body.child(grid("grid/featured".into(), &featured, true));
+        }
+        // The official catalog by category, each collapsible.
+        let mut groups: Vec<(String, Vec<&hermes::HubSkill>)> = Vec::new();
+        for x in m.official.iter().filter(|x| keep(x)) {
+            let t = skill_category(&x.category);
+            match groups.iter_mut().find(|(g, _)| *g == t) {
+                Some((_, v)) => v.push(x),
+                None => groups.push((t, vec![x])),
+            }
+        }
+        groups.sort_by(|a, b| (a.0 == "Other", &a.0).cmp(&(b.0 == "Other", &b.0)));
+        if m.official.iter().any(|x| keep(x)) || featured.is_empty() {
+            body = body.child(heading("Official catalog", String::new()));
+        }
+        if groups.is_empty() && m.error.is_none() {
+            let none = if m.official.is_empty() { "The catalog is empty" } else { "Nothing to show here" };
+            body = body.child(text(none).font(k.ty.small).color(c.text_faint).px(4.0).key("market-empty"));
+        }
+        for (title, skills) in groups {
+            let collapsed = s.market_collapsed.contains(&title);
+            let t = title.clone();
+            let chevron = if collapsed { &rune_kit::glyphs::CHEVRON_RIGHT } else { &rune_kit::glyphs::CHEVRON_DOWN };
+            let have = skills.iter().filter(|x| market_installed(s, x)).count();
+            let count = if have > 0 { format!("{} · {have} installed", skills.len()) } else { format!("{}", skills.len()) };
+            body = body.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .pt(4.0)
+                    .child(IconButton::new(chevron).label(if collapsed { "Expand" } else { "Collapse" }).variant(IconButtonVariant::Ghost).on_press(move |s: &mut State| {
+                        if !s.market_collapsed.remove(&t) {
+                            s.market_collapsed.insert(t.clone());
+                        }
+                    }).build(k))
+                    .child(text(title.clone()).font(k.ty.ui_medium).color(c.text_base).shrink().truncate())
+                    .child(text(count).font(k.ty.small).color(c.text_faint))
+                    .key(format!("mgroup/{title}")),
+            );
+            if !collapsed {
+                body = body.child(grid(format!("mgrid/{title}"), &skills, false));
+            }
+        }
+    }
+    col().w_full().h_full().min_h(0.0).items_center().scroll(ScrollSpec { stick_bottom: false }).child(body)
+}
+
+fn market_card(s: &State, x: &hermes::HubSkill, show_category: bool, k: &Kit) -> El {
+    let c = &k.c;
+    let m = &s.h.market;
+    let installed = market_installed(s, x);
+    let action: El = if let Some(job) = m.job(&x.identifier) {
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(rune_kit::Spinner::new().build(k))
+            .child(text(if job.install { "Installing…" } else { "Removing…" }).font(k.ty.small).color(c.text_muted))
+    } else if m.installed_name(x).is_some() {
+        // Installed from the hub: it can go again (a second press confirms).
+        let confirming = s.confirm_uninstall.as_deref() == Some(x.identifier.as_str());
+        let hub = x.clone();
+        let mut r = row().gap(6.0).center_y();
+        if !confirming {
+            r = r.child(text("Installed").font(k.ty.small).color(c.text_faint));
+        }
+        r.child(
+            Button::new(if confirming { "Confirm uninstall" } else { "Uninstall" })
+                .variant(if confirming { ButtonVariant::Danger } else { ButtonVariant::Ghost })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| {
+                    if s.confirm_uninstall.as_deref() == Some(hub.identifier.as_str()) {
+                        s.confirm_uninstall = None;
+                        s.h.market_uninstall(&hub);
+                    } else {
+                        s.confirm_uninstall = Some(hub.identifier.clone());
+                    }
+                })
+                .build(k),
+        )
+    } else if installed {
+        text("Installed").font(k.ty.small).color(c.text_faint)
+    } else {
+        let hub = x.clone();
+        Button::new("Install")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .disabled(s.h.conn != Conn::Connected)
+            .on_press(move |s: &mut State| s.h.market_install(&hub))
+            .build(k)
+    };
+    let top = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(x.name.clone()).font(k.ty.ui_medium).color(c.text_base).truncate().shrink().grow(1.0))
+        .child(action);
+    let mut card = col().w_full().h_full().gap(6.0).padding(12.0).radius(10.0).fill(c.layer_01).border(1.0, c.border_base).child(top);
+    card = card.child(
+        text(if x.description.is_empty() { "No description".to_owned() } else { x.description.clone() })
+            .font(k.ty.small)
+            .color(c.text_muted)
+            .wrap()
+            .max_lines(3)
+            .grow(1.0),
+    );
+    // Where it comes from, and how far it is trusted.
+    let mut meta = Vec::new();
+    if show_category && !x.category.is_empty() {
+        meta.push(skill_category(&x.category));
+    }
+    let source = market_source(&x.source);
+    if !source.is_empty() {
+        meta.push(source);
+    }
+    match x.trust.as_str() {
+        "builtin" => meta.push("Built in".into()),
+        "trusted" => meta.push("Trusted".into()),
+        "community" => meta.push("Community".into()),
+        _ => {}
+    }
+    if !meta.is_empty() {
+        card = card.child(text(meta.join("  ·  ")).font(k.ty.small).color(c.text_faint).truncate());
+    }
+    card
+}
+
 fn cron_form(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let f = &s.cron_form;
@@ -2378,12 +2702,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Settings => settings_page(s, &k),
         Page::Cron => cron_page(s, &k),
         Page::Skills => skills_page(s, &k),
+        Page::Market => market_page(s, &k),
         Page::Chat => chat_pane(s, &k, dark, cx.hover_none(), &mut layer),
     };
     let title = match s.h.selected.as_deref() {
         _ if s.page == Page::Settings => "Settings".to_owned(),
         _ if s.page == Page::Cron => "Scheduled tasks".to_owned(),
         _ if s.page == Page::Skills => "Skills".to_owned(),
+        _ if s.page == Page::Market => "Hermes Marketplace".to_owned(),
         None => "New chat".to_owned(),
         Some(id) => s.h.row(id).map(|r| r.display_title().to_owned()).unwrap_or_else(|| "Chat".into()),
     };
@@ -2474,7 +2800,7 @@ fn popup(s: &State, cx: &Cx<State>, k: &Kit) -> Option<El> {
         rune_kit::Toast::new("popup", "Forking…").lead(rune_kit::Spinner::new().build(k))
     } else {
         let p = s.popup.as_ref()?;
-        let mut t = rune_kit::Toast::new(format!("popup-{}", p.id), p.title.clone()).icon(k, if p.error { &rune_kit::glyphs::WARNING } else { &FORK });
+        let mut t = rune_kit::Toast::new(format!("popup-{}", p.id), p.title.clone()).icon(k, p.icon);
         if !p.detail.is_empty() {
             t = t.description(p.detail.clone());
         }
@@ -2584,6 +2910,10 @@ fn new_state(net: Net, cfg: Config) -> State {
         skill_group: SkillGroup::default(),
         skill_status: SkillStatus::default(),
         skill_collapsed: HashSet::new(),
+        market_filter: TextEdit::new(""),
+        market_status: MarketStatus::default(),
+        market_collapsed: HashSet::new(),
+        confirm_uninstall: None,
         pending_open: None,
         confirm_delete: None,
         list_open: true,

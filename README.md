@@ -16,6 +16,9 @@ Named for Hermes' winged sandals.
 - Search: filters titles instantly, then adds full-text matches from message history ("In messages")
 - Rename (double-click, or right-click › Rename) and archive (right-click › Archive, with Undo)
 - Ordered by each chat's last message (opening a chat doesn't move it); busy / unread / needs-attention dots per chat, live list refresh (`sessions.changed`)
+- **Hermes Marketplace**: the backend's skills hub, in the app. Featured skills and the whole official
+  catalog by category, search across the community sources too (ClawHub, skills.sh, GitHub, …), and
+  Install / Uninstall. Hermes runs its security scan on every install; the outcome pops up when it ends
 - **Scheduled tasks**: list, create, run now, pause / resume, delete (two-step), live refresh (`cron.changed`)
 - **Push delivery to the phone**: a task with `deliver: talaria` (the form's default; "Deliver here"
   switches an existing one) arrives on Android as a notification with the job's name and its reply,
