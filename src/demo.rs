@@ -10,7 +10,7 @@ use crate::State;
 use crate::net::Inbound;
 
 pub const SCENES: &[(&str, fn(&mut State))] =
-    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash)];
+    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash), ("update", update), ("updating", updating)];
 
 fn feed(s: &mut State, v: Value) { s.h.on_inbound(Inbound::Frame(v)); }
 
@@ -289,6 +289,22 @@ fn idle(s: &mut State) {
 "}));
     s.h.chats.get_mut("s1").unwrap().running = false;
     s.composer = rune::TextEdit::new("looks good, ship it");
+}
+
+/// A newer release is out: the sidebar's update card.
+fn update(s: &mut State) {
+    demo(s);
+    s.update = crate::Update::Available(release());
+}
+
+/// An update downloading.
+fn updating(s: &mut State) {
+    demo(s);
+    s.update = crate::Update::Downloading(release(), 42);
+}
+
+fn release() -> crate::update::Release {
+    crate::update::Release { version: "0.5.0".into(), page: "https://github.com/fpanizza1/talaria/releases".into(), asset: None }
 }
 
 /// Slash commands: two that ran (one printed, one failed) and the completions for `/mo`.

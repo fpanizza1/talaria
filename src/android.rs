@@ -3,10 +3,12 @@
 //! runs in the background. A tapped notification reaches the UI here: `TalariaNotify.nativeOpenChat`
 //! and `nativeOpenCron` hand it to the function [`on_open`] registered. `TalariaPush.nativeSetPush`
 //! hands over this install's push registration (install id, FCM token, key) for [`on_push`]'s
-//! function to send to Hermes.
+//! function to send to Hermes. An update the app downloaded goes the other way: [`install`] hands its
+//! APK to `TalariaUpdate`'s installer thread, which waits in `nativeNextInstall`.
 
+use std::ffi::CString;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use jni_sys::{JNIEnv, jclass, jstring};
 
@@ -97,6 +99,51 @@ pub extern "system" fn Java_app_talaria_TalariaNotify_nativeOpenCron(env: *mut J
     // SAFETY: called by ART with a valid env and a live (or null) string reference.
     if let Some(job) = unsafe { rust_string(env, job) } {
         open(Open::Cron(job));
+    }
+}
+
+/// The APK to install next, for `TalariaUpdate`'s installer thread.
+static INSTALL: Mutex<Option<String>> = Mutex::new(None);
+static INSTALL_READY: Condvar = Condvar::new();
+
+/// Hands the downloaded APK at `path` to the system installer (through `TalariaUpdate`).
+pub fn install(path: &str) {
+    *INSTALL.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_owned());
+    INSTALL_READY.notify_all();
+}
+
+type FailedFn = Box<dyn Fn(String) + Send>;
+static INSTALL_FAILED: Mutex<Option<FailedFn>> = Mutex::new(None);
+
+/// Routes an install that failed or was cancelled (its message) to `failed`.
+pub fn on_install_failed(failed: impl Fn(String) + Send + 'static) {
+    *INSTALL_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(failed));
+}
+
+/// `TalariaUpdate.nativeNextInstall()`: blocks the installer thread until there is an APK to
+/// install, and returns its path.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_talaria_TalariaUpdate_nativeNextInstall(env: *mut JNIEnv, _class: jclass) -> jstring {
+    let mut slot = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    let path = loop {
+        if let Some(p) = slot.take() {
+            break p;
+        }
+        slot = INSTALL_READY.wait(slot).unwrap_or_else(|e| e.into_inner());
+    };
+    drop(slot);
+    let Ok(c) = CString::new(path) else { return ptr::null_mut() };
+    // SAFETY: called by ART with a valid env; `c` is NUL-terminated (an ASCII path, so valid modified UTF-8).
+    unsafe { ((**env).NewStringUTF.unwrap())(env, c.as_ptr()) }
+}
+
+/// `TalariaUpdate.nativeInstallFailed(message)`: the install failed or the user cancelled it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_talaria_TalariaUpdate_nativeInstallFailed(env: *mut JNIEnv, _class: jclass, message: jstring) {
+    // SAFETY: called by ART with a valid env and a live (or null) string reference.
+    let message = unsafe { rust_string(env, message) }.unwrap_or_default();
+    if let Some(f) = &*INSTALL_FAILED.lock().unwrap_or_else(|e| e.into_inner()) {
+        f(message);
     }
 }
 

@@ -47,3 +47,5 @@ Name: "{autodesktop}\Talaria"; Filename: "{app}\talaria.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\talaria.exe"; Description: "{cm:LaunchProgram,Talaria}"; Flags: nowait postinstall skipifsilent
+; An update from the app itself runs this installer silently (src/update.rs): start it again.
+Filename: "{app}\talaria.exe"; Flags: nowait; Check: WizardSilent

@@ -9,6 +9,7 @@ mod config;
 mod demo;
 mod hermes;
 mod net;
+mod update;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -21,6 +22,10 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 use config::Config;
 use hermes::{Chat, Conn, Hermes, Item, channel_label};
 use net::Net;
+use update::Update;
+
+/// The running app, for work a press starts on another thread (an update's download).
+static APP: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock::new();
 
 /// Sidebar rows are virtualised, so every row (and channel header) shares one height: taller on
 /// a phone, for a finger and the larger type.
@@ -114,6 +119,10 @@ pub(crate) struct State {
     slash_sel: usize,
     /// Composer text whose completions Escape closed.
     slash_closed: Option<String>,
+    /// A newer release, and how far installing it got (the sidebar's update card).
+    update: Update,
+    /// The version whose card was closed with ×: it stays away until a newer one.
+    update_hidden: Option<String>,
 }
 
 /// A short-lived note floating over the chat, where it shows on a phone too (the sidebar's
@@ -272,6 +281,44 @@ impl State {
             }
             None => false,
         }
+    }
+
+    /// The update checker found `r`.
+    fn found_update(&mut self, r: update::Release) {
+        if !self.update.busy() && self.update.release().is_none_or(|old| old.version != r.version || matches!(self.update, Update::Available(_))) {
+            self.update = Update::Available(r);
+        }
+    }
+
+    /// Update pressed: download the release and install it, or, with nothing this build installs
+    /// from, open its page.
+    fn start_update(&mut self, tx: &mut Tx) {
+        let Some(r) = self.update.release().cloned() else { return };
+        let (Some(asset), Some(app)) = (r.asset.clone(), APP.get().cloned()) else {
+            let _ = tx.open_url(&r.page);
+            return;
+        };
+        self.update = Update::Downloading(r.clone(), 0);
+        std::thread::spawn(move || {
+            let progress = {
+                let app = app.clone();
+                move |pct| {
+                    app.update(move |s: &mut State, _| {
+                        if let Update::Downloading(_, p) = &mut s.update {
+                            *p = pct;
+                        }
+                    })
+                }
+            };
+            let done = update::download(&asset, progress).and_then(|path| {
+                let r = r.clone();
+                app.update(move |s: &mut State, _| s.update = Update::Installing(r));
+                update::install(&path)
+            });
+            if let Err(e) = done {
+                app.update(move |s: &mut State, _| s.update = Update::Failed(r, e));
+            }
+        });
     }
 
     fn open(&mut self, id: Option<String>) {
@@ -697,6 +744,9 @@ fn sidebar(s: &State, k: &Kit) -> El {
     if let Some(t) = &s.h.toast {
         sb = sb.footer(toast(t, k));
     }
+    if let Some(u) = update_card(s, k) {
+        sb = sb.footer(u);
+    }
     sb = sb.footer(footer);
     if list.is_empty() {
         let note = match (&s.h.conn, s.h.listed_once) {
@@ -754,6 +804,83 @@ fn toast(t: &hermes::Toast, k: &Kit) -> El {
     r.child(
         Button::new("×").variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Dismiss").on_press(|s: &mut State| s.h.toast = None).build(k),
     )
+}
+
+/// Above the connection footer while a newer release is out: what it is, and Update.
+fn update_card(s: &State, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let r = s.update.release()?;
+    if matches!(s.update, Update::Available(_)) && s.update_hidden.as_deref() == Some(r.version.as_str()) {
+        return None;
+    }
+    let (title, detail, error) = match &s.update {
+        Update::Downloading(_, p) => (format!("Downloading {}…", r.version), format!("{p}%"), false),
+        Update::Installing(_) if cfg!(target_os = "android") => ("Installing…".to_owned(), "Confirm in the installer".to_owned(), false),
+        Update::Installing(_) => ("Installing…".to_owned(), "Talaria restarts by itself".to_owned(), false),
+        Update::Failed(_, e) => ("Update failed".to_owned(), e.clone(), true),
+        _ => ("Update available".to_owned(), format!("Talaria {} · you have {}", r.version, update::CURRENT), false),
+    };
+    let mut head = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(el().size(8.0, 8.0).radius(4.0).fill(if error { c.danger.icon } else { c.info.icon }))
+        .child(text(title).font(k.ty.small_medium).color(c.text_base).shrink().grow(1.0));
+    if !s.update.busy() {
+        let version = r.version.clone();
+        head = head.child(
+            Button::new("×")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Not now")
+                .on_press(move |s: &mut State| {
+                    s.update_hidden = Some(version.clone());
+                    if matches!(s.update, Update::Failed(..)) {
+                        s.update = Update::Available(s.update.release().cloned().unwrap());
+                    }
+                })
+                .build(k),
+        );
+    }
+    let mut card = col()
+        .key("update")
+        .w_full()
+        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(if error { c.danger.bg } else { c.layer_02 })
+        .child(head)
+        .child(text(detail).font(k.ty.small).color(if error { c.danger.fg } else { c.text_muted }).wrap().w_full());
+    if let Update::Downloading(_, p) = s.update {
+        let p = f32::from(p.max(1));
+        card = card.child(
+            row().w_full().h(3.0).radius(2.0).fill(c.border_base).child(el().h(3.0).radius(2.0).grow(p).fill(c.info.icon)).child(el().h(3.0).grow(100.0 - p)),
+        );
+    }
+    if !s.update.busy() {
+        let label = match (&s.update, &r.asset) {
+            (_, None) => "Download",
+            (Update::Failed(..), _) => "Try again",
+            _ => "Update",
+        };
+        let page = r.page.clone();
+        card = card.child(
+            row()
+                .gap(6.0)
+                .child(Button::new(label).variant(ButtonVariant::Submit).control_size(ControlSize::Small).on_press_tx(|s: &mut State, tx| s.start_update(tx)).build(k))
+                .child(
+                    Button::new("What's new")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |_: &mut State, tx| {
+                            let _ = tx.open_url(&page);
+                        })
+                        .build(k),
+                ),
+        );
+    }
+    Some(card)
 }
 
 fn host_of(url: &str) -> String {
@@ -2380,6 +2507,8 @@ fn new_state(net: Net, cfg: Config) -> State {
         slash_closed: None,
         popups: 0,
         popup_timer: None,
+        update: Update::None,
+        update_hidden: None,
     };
     s.h.select(None);
     s
@@ -2425,6 +2554,34 @@ pub fn run() {
                     });
                 }
                 changed
+            })
+        }
+    });
+    let _ = APP.set(handle.clone());
+    // Looks for a newer release now (after the first frames) and every few hours.
+    std::thread::spawn({
+        let handle = handle.clone();
+        move || {
+            update::cleanup();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            loop {
+                match update::check() {
+                    Ok(Some(r)) => handle.update(move |s: &mut State, _| s.found_update(r)),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("talaria: update check: {e}"),
+                }
+                std::thread::sleep(update::EVERY);
+            }
+        }
+    });
+    #[cfg(target_os = "android")]
+    android::on_install_failed({
+        let handle = handle.clone();
+        move |e| {
+            handle.update(move |s: &mut State, _| {
+                if let Some(r) = s.update.release().cloned() {
+                    s.update = Update::Failed(r, e);
+                }
             })
         }
     });

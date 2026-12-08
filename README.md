@@ -30,6 +30,11 @@ Named for Hermes' winged sandals.
   message, or right-click (long-press on Android) for a menu that also has Copy
 - Approval cards for dangerous commands, and answers to the agent's clarifying questions
 - Auto-reconnect with backoff and a 15 s heartbeat
+- **Updates from the app**: when a newer GitHub release is out (checked at start and every 6 hours),
+  a card above the connection row offers it. On Windows, Update downloads it, checks its SHA-256,
+  installs it silently and restarts (the installer for an installed copy; the portable exe replaces
+  itself). On Android the APK goes to the system installer, which asks to confirm (the first time,
+  also to allow installs from Talaria). Elsewhere it opens the release page
 
 ## Run
 
@@ -130,6 +135,7 @@ on Rune's first frame, Rune's own `android-hello` included; use a real device.
 
 | File | What |
 | --- | --- |
+| `src/update.rs` | Update check (GitHub releases tagged `desktop-v*` / `android-v*`), download and install; `TalariaUpdate.kt` installs on Android |
 | `src/net.rs` | One thread owning the `/api/ws` JSON-RPC socket: auth, heartbeat, reconnect |
 | `src/hermes.rs` | Sessions, transcripts and the protocol (`session.list/resume/create`, `prompt.submit`, events, approvals; edits are a truncating `prompt.submit`, rewinds `session.undo` per turn, forks `session.branch`) |
 | `src/lib.rs` | The UI (rune-kit `SplitView`, virtualised `Sidebar`, `Markdown`, `TextArea`) and `run()`; `src/main.rs` calls it on desktop |
@@ -144,7 +150,7 @@ on Rune's first frame, Rune's own `android-hello` included; use a real device.
 ## Checking it
 
 ```sh
-cargo run -- --snap target/demo.png --scene demo      # also: grouped, settings, search, rename, cron, models, idle, list, draft, edit, rewind, menu, fork, ask, table, slash
+cargo run -- --snap target/demo.png --scene demo      # also: grouped, settings, search, rename, cron, models, idle, list, draft, edit, rewind, menu, fork, ask, table, slash, update, updating
 cargo run --example probe -- http://127.0.0.1:9119 <token | pw:user:pass> [--search WORD] [--write]
 ```
 

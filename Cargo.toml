@@ -1,6 +1,6 @@
 [package]
 name = "talaria"
-version = "0.4.1"
+version = "0.4.2"
 license = "MIT"
 edition = "2024"
 description = "A small, fast native client for a remote Hermes Agent, built on Rune."
@@ -28,6 +28,8 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "770553b5b38312efa
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Checks a downloaded update against the digest GitHub publishes for it.
+sha2 = "0.10"
 tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 url = "2"

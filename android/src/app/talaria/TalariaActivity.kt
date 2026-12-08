@@ -9,7 +9,7 @@ import dev.rune.RuneActivity
 /**
  * Rune's activity, plus what notifications need: the notification permission, this install's push
  * registration ([TalariaPush]), and opening what a tapped notification names (a chat, or a scheduled task's
- * latest run). Nothing keeps running once the app leaves the screen: Hermes pushes instead.
+ * latest run), and the installer's answers for an update. Nothing keeps running once the app leaves the screen: Hermes pushes instead.
  */
 class TalariaActivity : RuneActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -22,6 +22,8 @@ class TalariaActivity : RuneActivity() {
         // This install's FCM token and key, registered with Hermes by the Rust side once connected.
         TalariaPush.nativeReady = true
         TalariaPush.start(this)
+        // Installs an update the app downloaded (Sidebar › Update).
+        TalariaUpdate.start(this)
         openFrom(intent)
     }
 
@@ -44,6 +46,11 @@ class TalariaActivity : RuneActivity() {
 
     private fun openFrom(intent: Intent?) {
         intent ?: return
+        if (intent.action == TalariaUpdate.ACTION_INSTALL_STATUS) {
+            TalariaUpdate.onStatus(this, intent)
+            intent.action = null
+            return
+        }
         intent.getStringExtra(TalariaNotify.EXTRA_CHAT)?.let { chat ->
             intent.removeExtra(TalariaNotify.EXTRA_CHAT)
             if (chat.isNotEmpty()) TalariaNotify.nativeOpenChat(chat)
