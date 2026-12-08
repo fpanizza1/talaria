@@ -1,6 +1,6 @@
 [package]
 name = "talaria"
-version = "0.4.0"
+version = "0.4.1"
 license = "MIT"
 edition = "2024"
 description = "A small, fast native client for a remote Hermes Agent, built on Rune."

@@ -762,6 +762,14 @@ fn host_of(url: &str) -> String {
 
 // ------------------------------------------------------------------------------------ chat
 
+/// A link pressed in a reply: the system opens it (the browser, the mail app). Only `http:`,
+/// `https:` and `mailto:` go out; anything else is refused and nothing opens.
+fn open_link(_: &mut State, url: &str, tx: &mut Tx) {
+    if let Err(e) = tx.open_url(url.trim()) {
+        eprintln!("talaria: not opening {url}: {e:?}");
+    }
+}
+
 /// `select`: whether its text can be selected. Not on a phone, where a long press on selectable
 /// text starts Android's own text selection instead of opening the message's menu (whose Copy
 /// stands in for it).
@@ -782,9 +790,9 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool, select:
         // Tables keep their columns and scroll sideways when wider than the pane (a phone's
         // above all); code still wraps.
         Item::Assistant { text: t, streaming: false } => memo(format!("a/{chat_key}/{i}"), (t.len(), dark, select), || {
-            col().w_full().child(Markdown::new(t.clone()).selectable(select).wrap_anywhere(true).scroll_wide(true).wrap_code(true).build(k))
+            col().w_full().child(Markdown::new(t.clone()).selectable(select).on_link_tx(open_link).wrap_anywhere(true).scroll_wide(true).wrap_code(true).build(k))
         }),
-        Item::Assistant { text: t, streaming: true } => col().w_full().child(Markdown::new(t.clone()).streaming(true).wrap_anywhere(true).scroll_wide(true).wrap_code(true).build(k)),
+        Item::Assistant { text: t, streaming: true } => col().w_full().child(Markdown::new(t.clone()).streaming(true).on_link_tx(open_link).wrap_anywhere(true).scroll_wide(true).wrap_code(true).build(k)),
         Item::Tool { name, context, summary, done, .. } => {
             let mark = if *done { el().size(6.0, 6.0).radius(3.0).fill(c.text_faint) } else { rune_kit::Spinner::new().build(k) };
             let mut line = row()

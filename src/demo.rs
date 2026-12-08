@@ -407,4 +407,20 @@ mod tests {
         assert!(items.iter().any(|i| matches!(i, crate::hermes::Item::Command { text, done: true, error: false, .. } if text == "/usage")));
         assert!(items.iter().any(|i| matches!(i, crate::hermes::Item::Command { text, error: true, .. } if text == "/frobnicate")));
     }
+
+    /// A tap on a link in a reply asks the system to open it, a bare `www.` one too.
+    #[test]
+    fn tapping_a_link_opens_it() {
+        for (reply, want) in [("[Docs](https://example.com/docs)", "https://example.com/docs"), ("www.example.org", "http://www.example.org")] {
+            let mut rt = phone();
+            let items = &mut rt.state.h.chats.get_mut("s1").unwrap().items;
+            items.push(crate::hermes::Item::User { text: "link?".into(), row_id: None });
+            items.push(crate::hermes::Item::Assistant { text: reply.into(), streaming: false });
+            rt.invalidate();
+            settle(&mut rt);
+            let ([x, y, _, h], _) = rt.presented("item/s1/6").expect("the reply is on screen");
+            tap(&mut rt, (x + 12.0, y + h / 2.0));
+            assert_eq!(rt.take_url_requests(), vec![want.to_owned()], "tapping {reply:?}");
+        }
+    }
 }
