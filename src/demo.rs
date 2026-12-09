@@ -742,6 +742,101 @@ mod tests {
         }
     }
 
+    fn snapshot(rows: Value) -> Value {
+        json!({"session_id": "s1", "subscription_id": "sub-1", "revision": 8, "execution_generation": 4, "messages": rows, "info": {}})
+    }
+
+    #[test]
+    fn the_session_socket_rewinds_to_a_stored_row() {
+        let mut rt = desktop(exchanges_1_0);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.rewind_to("s1", 1)); // after the first reply
+        assert!(rt.state.h.chats["s1"].rewinding);
+        let id = calls(&rt, from)[0].0;
+        answer(&mut rt, id, snapshot(stored_rows()));
+        let sent = calls(&rt, from);
+        assert_eq!(sent.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["session.resume", "session.mutate"]);
+        let p = &sent[1].2;
+        assert_eq!((p["operation"].as_str(), &p["payload"], p["expected_revision"].as_i64()), (Some("rewind"), &json!({"target_message_id": 14}), Some(8)));
+        answer(&mut rt, sent[1].0, json!({"session_id": "s1", "operation": "rewind", "revision": 9, "execution_generation": 5, "rewound_count": 2}));
+        let chat = &rt.state.h.chats["s1"];
+        assert_eq!((chat.turns(), chat.rewinding), (1, false));
+    }
+
+    #[test]
+    fn the_session_socket_edits_with_a_rewind_then_a_plain_send() {
+        let mut rt = desktop(exchanges_1_0);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.edit("s1", 2, "two, again"));
+        let id = calls(&rt, from)[0].0;
+        answer(&mut rt, id, snapshot(stored_rows()));
+        let rewind = calls(&rt, from + 1);
+        assert_eq!(rewind[0].2["payload"], json!({"target_message_id": 14}));
+        assert!(rewind.iter().all(|c| c.1 != "prompt.submit"), "the send waits for the cut");
+        let from = rt.state.h.sent.len();
+        answer(&mut rt, rewind[0].0, json!({"session_id": "s1", "operation": "rewind", "revision": 9, "execution_generation": 5}));
+        let sent = calls(&rt, from);
+        assert_eq!(sent[0].1, "prompt.submit");
+        let mut keys: Vec<&str> = sent[0].2.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["session_id", "submission_id", "text"], "no truncation keys there");
+        assert_eq!(sent[0].2["text"], "two, again");
+    }
+
+    #[test]
+    fn a_cut_of_a_chat_that_changed_elsewhere_is_refused() {
+        let mut rows = stored_rows().as_array().unwrap().clone();
+        rows.push(json!({"role": "user", "text": "from another device", "row_id": 16}));
+        for act in [|s: &mut State| s.rewind_to("s1", 1), |s: &mut State| s.h.edit("s1", 2, "mine"), |s: &mut State| s.fork_at("s1", 1)] {
+            let mut rt = desktop(exchanges_1_0);
+            let from = rt.state.h.sent.len();
+            rt.update(move |s, _| act(s));
+            let id = calls(&rt, from)[0].0;
+        answer(&mut rt, id, snapshot(json!(rows)));
+            let sent = calls(&rt, from);
+            assert_eq!(sent.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["session.resume", "session.resume"], "nothing is cut; the chat reloads");
+            answer(&mut rt, sent[1].0, snapshot(json!(rows)));
+            let chat = &rt.state.h.chats["s1"];
+            assert_eq!((chat.turns(), chat.rewinding, chat.running, rt.state.h.forking), (3, false, false, false));
+        }
+    }
+
+    #[test]
+    fn a_refused_edit_gives_the_text_back() {
+        let mut rt = desktop(exchanges_1_0);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.edit("s1", 0, "one, again"));
+        let id = calls(&rt, from)[0].0;
+        answer(&mut rt, id, snapshot(stored_rows()));
+        let id = calls(&rt, from + 1)[0].0;
+        refuse(&mut rt, id, json!({"code": 4001, "message": "invalid_params", "data": {"field": "target_message_id", "detail": "compacted: summarized"}}));
+        assert_eq!(rt.state.composer.text, "one, again");
+        assert_eq!(rt.state.h.toast.as_ref().unwrap().text, "Couldn't edit the message: Hermes has summarized that part of the chat");
+    }
+
+    #[test]
+    fn a_skill_counts_as_a_turn() {
+        let mut rt = desktop(exchanges);
+        rt.update(|s, _| s.h.send("/someskill".into()));
+        let id = rt.state.h.last_id();
+        answer(&mut rt, id, json!({"type": "skill", "message": "expanded skill prompt"}));
+        assert_eq!(rt.state.h.chats["s1"].turns(), 3);
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "method": "event",
+                "params": {"type": "message.complete", "session_id": "rt-1", "payload": {"text": "skill reply"}}})));
+        });
+        settle(&mut rt);
+        let last = rt.state.h.chats["s1"].items.len() - 1;
+        assert!(matches!(&rt.state.h.chats["s1"].items[last], crate::hermes::Item::Assistant { text, .. } if text == "skill reply"));
+        rt.update(move |s, _| s.fork_at("s1", last));
+        let id = rt.state.h.last_id();
+        let mut rows = stored_rows().as_array().unwrap().clone();
+        rows.extend([json!({"role": "user", "text": "expanded skill prompt"}), json!({"role": "assistant", "text": "skill reply"})]);
+        let from = rt.state.h.sent.len();
+        answer(&mut rt, id, json!({"session_id": "rt-2", "stored_session_id": "s1b", "title": "t", "messages": rows}));
+        assert!(calls(&rt, from).iter().all(|c| c.1 != "session.undo"), "the fork keeps the skill's turn");
+    }
+
     #[test]
     fn stop_command_stops_the_reply_and_the_background_work() {
         let mut rt = desktop(exchanges_1_0);

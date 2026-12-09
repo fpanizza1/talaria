@@ -95,7 +95,7 @@ pub enum Item {
     Tool { id: String, name: String, context: String, summary: String, done: bool },
     /// A slash command the user ran (`slash.exec`), and what it printed. Not part of the stored
     /// transcript: it shows until the chat is resumed.
-    Command { text: String, output: String, error: bool, done: bool },
+    Command { text: String, output: String, error: bool, done: bool, turn: bool },
     Notice(String),
     Error(String),
     Approval(Approval),
@@ -227,6 +227,11 @@ pub struct Chat {
     revision: Option<i64>,
 }
 
+impl Item {
+    /// Whether it starts a user turn: a message, or a command that sent one (a skill).
+    pub fn is_turn(&self) -> bool { matches!(self, Item::User { .. } | Item::Command { turn: true, .. }) }
+}
+
 impl Chat {
     pub fn needs_attention(&self) -> bool {
         self.items.iter().any(|i| match i {
@@ -236,17 +241,23 @@ impl Chat {
         })
     }
 
+    /// Keeps the revision and generation a snapshot or a mutation's receipt names.
+    fn take_fences(&mut self, r: &Value) {
+        self.revision = r.get("revision").and_then(Value::as_i64).or(self.revision);
+        self.generation = r.get("execution_generation").and_then(Value::as_i64).or(self.generation);
+    }
+
     /// Every user turn: the backend counts truncation ordinals and `session.undo` in these.
-    pub fn turns(&self) -> usize { self.items.iter().filter(|i| matches!(i, Item::User { .. })).count() }
+    pub fn turns(&self) -> usize { self.items.iter().filter(|i| i.is_turn()).count() }
 
     /// User turns from the start up to and including item `index`.
     pub fn turns_through(&self, index: usize) -> usize {
-        self.items.iter().take(index + 1).filter(|i| matches!(i, Item::User { .. })).count()
+        self.items.iter().take(index + 1).filter(|i| i.is_turn()).count()
     }
 
     /// The index of user turn `turn` (0-based).
     fn turn_index(&self, turn: usize) -> Option<usize> {
-        self.items.iter().enumerate().filter(|(_, i)| matches!(i, Item::User { .. })).nth(turn).map(|(i, _)| i)
+        self.items.iter().enumerate().filter(|(_, i)| i.is_turn()).nth(turn).map(|(i, _)| i)
     }
 
     /// Drops user turn `turn` and everything after it. Rows are rewritten by the backend's
@@ -352,7 +363,7 @@ impl Chat {
     fn streamed_this_turn(&self) -> bool {
         for item in self.items.iter().rev() {
             match item {
-                Item::User { .. } => return false,
+                i if i.is_turn() => return false,
                 Item::Assistant { text, .. } if !text.is_empty() => return true,
                 _ => {}
             }
@@ -420,9 +431,11 @@ enum Pending {
     Edit { chat: String, params: Value },
     /// A `session.undo`, and how many more turns the rewind still drops after it.
     Undo { chat: String, remaining: usize },
-    /// Hermes 1.0: a fresh snapshot of a chat about to be forked part-way, for the stored row
-    /// its first `keep_turns` user turns end at.
-    BranchRows { fork: Fork, keep_turns: usize },
+    /// Hermes 1.0: a fresh snapshot of a chat about to be cut after its first `keep` user turns
+    /// (of the `shown` it has here), for the stored rows there.
+    CutRows { chat: String, keep: usize, shown: usize, cut: Cut },
+    /// Hermes 1.0: `session.mutate` operation `rewind`, and an edited message to send after it.
+    Rewind { chat: String, text: Option<String> },
     /// The fork itself: `session.branch`, or on Hermes 1.0 `session.mutate` operation `branch`.
     Branch(Fork),
     /// `process.stop`: the rest of a `/stop` on Hermes 1.0, and whether it also stopped a reply.
@@ -458,6 +471,13 @@ enum Pending {
     /// `slash.exec` (or `command.dispatch`, `dispatch`) of a command in a chat.
     Slash { chat: String, command: String, dispatch: bool },
     Ignore,
+}
+
+/// What a cut of a chat on Hermes 1.0 is for.
+enum Cut {
+    Fork(Fork),
+    /// A rewind, and an edited message to send after it.
+    Rewind(Option<String>),
 }
 
 /// A fork on the wire.
@@ -665,6 +685,8 @@ pub struct Hermes {
     pub slash: Slash,
     /// Text a command asked to put in the composer (`prefill`), for the UI to take.
     pub prefill: Option<String>,
+    /// An edited message that couldn't be sent, for the composer (unless a draft is there).
+    pub unsent: Option<String>,
     /// Every call sent, for tests to read.
     #[cfg(test)]
     pub sent: Vec<Value>,
@@ -743,6 +765,7 @@ impl Hermes {
             push_state: PushState::Unknown,
             slash: Slash::default(),
             prefill: None,
+            unsent: None,
             #[cfg(test)]
             sent: Vec::new(),
         }
@@ -834,7 +857,7 @@ impl Hermes {
         let command = files.is_empty() && is_command(&text);
         let chat = self.chats.entry(key.clone()).or_default();
         if command {
-            chat.items.push(Item::Command { text: text.clone(), output: String::new(), error: false, done: false });
+            chat.items.push(Item::Command { text: text.clone(), output: String::new(), error: false, done: false, turn: false });
             if let Some(rt) = chat.runtime_id.clone() {
                 self.run_command(&key, &rt, text);
                 return;
@@ -996,7 +1019,7 @@ impl Hermes {
     fn command_done(&mut self, chat: &str, command: &str, out: String, failed: bool) {
         let Some(c) = self.chats.get_mut(chat) else { return };
         let found = c.items.iter_mut().rev().find_map(|i| match i {
-            Item::Command { text, output, error, done } if !*done && text == command => Some((output, error, done)),
+            Item::Command { text, output, error, done, .. } if !*done && text == command => Some((output, error, done)),
             _ => None,
         });
         match found {
@@ -1006,7 +1029,7 @@ impl Hermes {
                 *done = true;
             }
             // The transcript was replaced (a resume) while it ran: show it again.
-            None => c.items.push(Item::Command { text: command.to_owned(), output: out, error: failed, done: true }),
+            None => c.items.push(Item::Command { text: command.to_owned(), output: out, error: failed, done: true, turn: false }),
         }
     }
 
@@ -1024,7 +1047,7 @@ impl Hermes {
                 let arg = command.trim_start().split_once(char::is_whitespace).map(|(_, a)| a.trim()).unwrap_or("");
                 let next = format!("/{} {arg}", target.trim_start_matches('/')).trim_end().to_owned();
                 self.command_done(&chat, &command, format!("→ {next}"), false);
-                self.chats.entry(chat.clone()).or_default().items.push(Item::Command { text: next.clone(), output: String::new(), error: false, done: false });
+                self.chats.entry(chat.clone()).or_default().items.push(Item::Command { text: next.clone(), output: String::new(), error: false, done: false, turn: false });
                 self.dispatch_command(&chat, next);
             }
             "send" | "skill" => {
@@ -1034,6 +1057,9 @@ impl Hermes {
                 let Some(rt) = c.runtime_id.clone().filter(|_| !message.trim().is_empty()) else { return };
                 c.running = true;
                 c.activity = Some("Sending…".into());
+                if let Some(Item::Command { turn, .. }) = c.items.iter_mut().rev().find(|i| matches!(i, Item::Command { text, .. } if *text == command)) {
+                    *turn = true;
+                }
                 self.call("prompt.submit", json!({"session_id": rt, "text": message}), Pending::Submit(chat.clone()));
                 self.bump(&chat);
             }
@@ -1124,7 +1150,8 @@ impl Hermes {
     }
 
     /// Replaces user message `index` with `text`: the backend drops that turn and everything
-    /// after it, then runs `text` in its place (`prompt.submit` with a truncation target).
+    /// after it, then runs `text` in its place (`prompt.submit` with a truncation target; on
+    /// Hermes 1.0 a rewind, then a plain `prompt.submit`).
     pub fn edit(&mut self, chat_id: &str, index: usize, text: &str) {
         let text = text.trim().to_owned();
         if text.is_empty() || !self.can_rewrite(chat_id) {
@@ -1134,7 +1161,8 @@ impl Hermes {
         let Some(Item::User { row_id, .. }) = chat.items.get(index) else { return };
         let row_id = *row_id;
         let turn = chat.turns_through(index) - 1;
-        let later = chat.turns() - turn - 1;
+        let shown = chat.turns();
+        let later = shown - turn - 1;
         let rt = chat.runtime_id.clone().unwrap();
         // Explicit consent for each kind of cut, as Hermes Desktop sends it: the stored row is
         // the durable target; the ordinal is the fallback for messages sent since the resume.
@@ -1155,28 +1183,58 @@ impl Hermes {
             params["confirm_deep_truncate"] = json!(true);
         }
         chat.cut_at_turn(turn);
+        let sent = text.clone();
         chat.items.push(Item::User { text, row_id: None, files: Vec::new() });
         chat.running = true;
         chat.activity = Some("Sending…".into());
-        self.call("prompt.submit", params.clone(), Pending::Edit { chat: chat_id.to_owned(), params });
+        if self.canonical {
+            self.read_cut(chat_id, turn, shown, Cut::Rewind(Some(sent)));
+        } else {
+            self.call("prompt.submit", params.clone(), Pending::Edit { chat: chat_id.to_owned(), params });
+        }
         self.bump(chat_id);
     }
 
     /// Takes a chat back to its first `keep_turns` user turns, dropping the rest: one
-    /// `session.undo` (which drops the last turn) per removed turn, one after another.
+    /// `session.undo` (which drops the last turn) per removed turn, one after another; on Hermes
+    /// 1.0 one `session.mutate` operation `rewind`.
     pub fn rewind(&mut self, chat_id: &str, keep_turns: usize) {
         if !self.can_rewrite(chat_id) {
             return;
         }
         let chat = self.chats.get_mut(chat_id).unwrap();
-        let remove = chat.turns().saturating_sub(keep_turns);
+        let shown = chat.turns();
+        let remove = shown.saturating_sub(keep_turns);
         if remove == 0 {
             return;
         }
         chat.cut_at_turn(keep_turns);
         chat.rewinding = true;
         let rt = chat.runtime_id.clone().unwrap();
+        if self.canonical {
+            return self.read_cut(chat_id, keep_turns, shown, Cut::Rewind(None));
+        }
         self.call("session.undo", json!({"session_id": rt}), Pending::Undo { chat: chat_id.to_owned(), remaining: remove - 1 });
+    }
+
+    /// Hermes 1.0 cuts a chat at a stored row, and messages sent since it was opened have no row
+    /// id here: reads the chat afresh first.
+    fn read_cut(&mut self, chat_id: &str, keep: usize, shown: usize, cut: Cut) {
+        self.call("session.resume", json!({"session_id": chat_id}), Pending::CutRows { chat: chat_id.to_owned(), keep, shown, cut });
+    }
+
+    /// A cut that didn't happen: says so, and shows the chat as the backend has it.
+    fn cut_failed(&mut self, chat: &str, cut: Cut, why: String) {
+        let why = if why.contains("compacted:") { "Hermes has summarized that part of the chat".into() } else { why };
+        match cut {
+            Cut::Fork(fork) => return self.fork_failed(&fork, why),
+            Cut::Rewind(None) => self.toast(format!("Couldn't rewind: {why}"), true),
+            Cut::Rewind(text) => {
+                self.unsent = text;
+                self.toast(format!("Couldn't edit the message: {why}"), true);
+            }
+        }
+        self.resync(chat);
     }
 
     /// Forks a chat into a new one holding its first `keep_turns` user turns (and their
@@ -1192,9 +1250,10 @@ impl Hermes {
         }
         self.forking = true;
         match fork.keep_turns {
-            // Messages sent since the chat was opened have no row id here: read them afresh.
-            Some(keep_turns) if self.canonical => {
-                self.call("session.resume", json!({"session_id": fork.parent}), Pending::BranchRows { fork, keep_turns });
+            Some(keep) if self.canonical => {
+                let parent = fork.parent.clone();
+                let shown = self.chats[&parent].turns();
+                self.read_cut(&parent, keep, shown, Cut::Fork(fork));
             }
             _ => self.send_fork(fork),
         }
@@ -2066,26 +2125,54 @@ impl Hermes {
                     }
                 }
             }
-            Pending::BranchRows { mut fork, keep_turns } => {
-                if let Some(c) = self.chats.get_mut(&fork.parent) {
-                    c.revision = r.get("revision").and_then(Value::as_i64).or(c.revision);
-                    c.generation = r.get("execution_generation").and_then(Value::as_i64).or(c.generation);
+            Pending::CutRows { chat, keep, shown, cut } => {
+                if let Some(c) = self.chats.get_mut(&chat) {
+                    c.take_fences(&r);
                 }
-                let rows = r.get("messages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-                match turns_end(rows, keep_turns) {
-                    Ok(through) => {
-                        fork.through = through;
+                // Each user turn's row, and the row before it (where the turns before it end).
+                let mut turns: Vec<(Option<i64>, Option<i64>)> = Vec::new();
+                let mut last = None;
+                for m in r.get("messages").and_then(Value::as_array).into_iter().flatten() {
+                    let row = m.get("row_id").and_then(Value::as_i64);
+                    if transcript(std::slice::from_ref(m)).iter().any(Item::is_turn) {
+                        turns.push((row, last));
+                    }
+                    last = row.or(last);
+                }
+                // Counting turns only names the right row while both sides have the same ones.
+                if turns.len() != shown {
+                    if matches!(cut, Cut::Fork(_)) {
+                        self.resync(&chat);
+                    }
+                    return self.cut_failed(&chat, cut, "it had changed, so it was reloaded. Try again".into());
+                }
+                match (cut, turns.get(keep)) {
+                    (Cut::Fork(fork), None) => self.send_fork(fork),
+                    (Cut::Fork(mut fork), Some((_, Some(end)))) => {
+                        fork.through = Some(*end);
                         self.send_fork(fork);
                     }
-                    Err(()) => self.fork_failed(&fork, "This part of the chat isn't saved yet".into()),
+                    (Cut::Rewind(text), Some((Some(row), _))) => {
+                        self.mutate(&chat, "rewind", json!({"target_message_id": row}), Pending::Rewind { chat: chat.clone(), text });
+                    }
+                    (cut, _) => self.cut_failed(&chat, cut, "that message isn't saved yet".into()),
+                }
+            }
+            Pending::Rewind { chat, text } => {
+                let Some(c) = self.chats.get_mut(&chat) else { return };
+                c.take_fences(&r);
+                c.rewinding = false;
+                match (text, c.runtime_id.clone()) {
+                    (Some(text), Some(rt)) => self.submit(&chat, &rt, text, Vec::new()),
+                    _ => self.refresh_list(),
                 }
             }
             Pending::Branch(fork) => {
                 // Hermes 1.0 names the new chat only: opening it loads the transcript.
                 let child = str_of(&r, "branched_session_id");
                 if !child.is_empty() {
-                    if let (Some(rev), Some(c)) = (r.get("revision").and_then(Value::as_i64), self.chats.get_mut(&fork.parent)) {
-                        c.revision = Some(rev);
+                    if let Some(c) = self.chats.get_mut(&fork.parent) {
+                        c.take_fences(&r);
                     }
                     let count = r.get("copied_messages").and_then(Value::as_u64).unwrap_or(0);
                     self.fork_opened(&fork, child, fork.name.clone(), count);
@@ -2195,7 +2282,11 @@ impl Hermes {
                 self.toast(format!("Couldn't rewind: {msg}"), true);
                 self.resync(&chat);
             }
-            Pending::BranchRows { fork, .. } => self.fork_failed(&fork, msg),
+            Pending::CutRows { chat, cut, .. } => self.cut_failed(&chat, cut, msg),
+            Pending::Rewind { chat, text } => {
+                let msg = if msg.starts_with("session_busy") { "Hermes is still working in it".into() } else { msg };
+                self.cut_failed(&chat, Cut::Rewind(text), msg);
+            }
             Pending::Branch(mut fork) => {
                 if !fork.retried && self.refresh_fences(&fork.parent) {
                     fork.retried = true;
@@ -2311,7 +2402,7 @@ impl Hermes {
             if files.is_empty() && is_command(&text) {
                 let chat = self.chats.get_mut(key).unwrap();
                 if !chat.items.iter().any(|i| matches!(i, Item::Command { text: t, done: false, .. } if *t == text)) {
-                    chat.items.push(Item::Command { text: text.clone(), output: String::new(), error: false, done: false });
+                    chat.items.push(Item::Command { text: text.clone(), output: String::new(), error: false, done: false, turn: false });
                 }
                 self.run_command(key, &rt, text);
                 continue;
@@ -2735,19 +2826,6 @@ fn transcript(messages: &[Value]) -> Vec<Item> {
         }
     }
     items
-}
-
-/// The stored row the first `keep` user turns of a transcript end at: `None` when they are all
-/// of it, an error when that row has no id.
-fn turns_end(messages: &[Value], keep: usize) -> Result<Option<i64>, ()> {
-    let mut turns = 0;
-    for (i, m) in messages.iter().enumerate() {
-        turns += transcript(std::slice::from_ref(m)).iter().filter(|i| matches!(i, Item::User { .. })).count();
-        if turns > keep {
-            return messages[..i].iter().rev().find_map(|m| m.get("row_id").and_then(Value::as_i64)).map(Some).ok_or(());
-        }
-    }
-    Ok(None)
 }
 
 fn now() -> f64 {

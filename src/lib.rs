@@ -407,6 +407,9 @@ impl State {
             // A command handed text back for the composer (to edit, then send).
             self.set_composer(t);
         }
+        if let Some(t) = self.h.unsent.take().filter(|_| self.composer.text.trim().is_empty()) {
+            self.set_composer(t);
+        }
         if let Some(id) = self.h.open_request.take() {
             // A fork exists: show it.
             self.open(Some(id));
@@ -1042,7 +1045,7 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool, select:
         }
         // A slash command: on the user's side, as a tool line rather than a bubble, with what
         // it printed under it.
-        Item::Command { text: cmd, output, error, done } => {
+        Item::Command { text: cmd, output, error, done, .. } => {
             let mark = if *done { el().size(6.0, 6.0).radius(3.0).fill(if *error { c.danger.fg } else { c.text_faint }) } else { rune_kit::Spinner::new().build(k) };
             let mut block = col().w_full().items_end().gap(6.0).child(
                 row()
@@ -1174,7 +1177,7 @@ fn exchange_ends(chat: &Chat) -> Ends {
     let mut pending = None;
     for (i, item) in chat.items.iter().enumerate() {
         match item {
-            Item::User { .. } => ends.extend(pending.take()),
+            i if i.is_turn() => ends.extend(pending.take()),
             Item::Assistant { streaming: false, .. } => pending = Some(i),
             _ => {}
         }
