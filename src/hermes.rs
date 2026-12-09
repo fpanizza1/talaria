@@ -220,6 +220,9 @@ pub struct Chat {
     pub subagents: Vec<Subagent>,
     /// How full the context window is: tokens used, the window, percent.
     pub context: Option<(u64, u64, u64)>,
+    /// Hermes 1.0's session socket: the execution generation its last snapshot, receipt or event
+    /// named. `session.interrupt` there must name it (a stale one is refused).
+    generation: Option<i64>,
 }
 
 impl Chat {
@@ -400,6 +403,8 @@ enum Pending {
     Resume(String),
     Create,
     Submit(String),
+    /// The Stop of a chat's turn.
+    Stop,
     /// A lightweight resume (no history) so a chat that isn't open can be renamed.
     TitleResume { id: String, title: String },
     Title(String),
@@ -596,6 +601,11 @@ pub struct Hermes {
     list_legacy: bool,
     /// The list call just failed once and was resent in the other format.
     list_retried: bool,
+    /// This socket is Hermes 1.0's session authority (`hermes-gateway-v1`), not the TUI sidecar:
+    /// its snapshots carry a `subscription_id`. Learned from the first create or resume.
+    canonical: bool,
+    /// Unique per connection, so submission ids never repeat across reconnects or launches.
+    conn_nonce: u128,
     /// Runtime ids of chats resumed only to be renamed (their history isn't loaded).
     title_runtime: HashMap<String, String>,
     pub toast: Option<Toast>,
@@ -685,6 +695,8 @@ impl Hermes {
             list_dirty: false,
             list_legacy: false,
             list_retried: false,
+            canonical: false,
+            conn_nonce: 0,
             title_runtime: HashMap::new(),
             toast: None,
             search_query: String::new(),
@@ -720,9 +732,14 @@ impl Hermes {
     #[allow(dead_code)]
     pub fn pending_ids(&self) -> Vec<u64> { self.pending.keys().copied().collect() }
 
-    fn call(&mut self, method: &str, params: Value, why: Pending) -> u64 {
+    fn call(&mut self, method: &str, mut params: Value, why: Pending) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        // Hermes 1.0's session socket refuses a send without an idempotency key (a bare
+        // `invalid_params`); the older sidecar refuses the key as unknown. Sent only to the former.
+        if method == "prompt.submit" && self.canonical && params.get("submission_id").is_none() {
+            params["submission_id"] = json!(format!("talaria-{}-{id}", self.conn_nonce));
+        }
         self.pending.insert(id, why);
         let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.net.send(&frame);
@@ -984,7 +1001,11 @@ impl Hermes {
     pub fn stop(&mut self) {
         let Some(chat) = self.current() else { return };
         if let Some(rt) = chat.runtime_id.clone() {
-            self.call("session.interrupt", json!({"session_id": rt}), Pending::Ignore);
+            let mut params = json!({"session_id": rt});
+            if self.canonical {
+                params["execution_generation"] = json!(chat.generation.unwrap_or(0));
+            }
+            self.call("session.interrupt", params, Pending::Stop);
         }
     }
 
@@ -1454,6 +1475,8 @@ impl Hermes {
             Inbound::Connected => {
                 self.conn = Conn::Connected;
                 self.pending.clear();
+                self.canonical = false;
+                self.conn_nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
                 self.list_inflight = false;
                 // A new socket has no live sessions attached: every chat resumes again.
                 self.runtime.clear();
@@ -1543,10 +1566,7 @@ impl Hermes {
                 let Some(id) = id.as_u64() else { return };
                 let Some(why) = self.pending.remove(&id) else { return };
                 match v.get("error") {
-                    Some(err) => {
-                        let msg = err.get("message").and_then(Value::as_str).unwrap_or("request failed").to_owned();
-                        self.on_error(why, msg);
-                    }
+                    Some(err) => self.on_error(why, error_text(err)),
                     None => self.on_result(why, v.get("result").cloned().unwrap_or(Value::Null)),
                 }
             }
@@ -1555,6 +1575,9 @@ impl Hermes {
     }
 
     fn on_result(&mut self, why: Pending, r: Value) {
+        if matches!(why, Pending::Create | Pending::Resume(_) | Pending::TitleResume { .. }) && r.get("subscription_id").is_some() {
+            self.canonical = true;
+        }
         match why {
             Pending::List => {
                 self.list_inflight = false;
@@ -1595,6 +1618,7 @@ impl Hermes {
                 chat.loading = false;
                 chat.items = r.get("messages").and_then(Value::as_array).map(|m| transcript(m)).unwrap_or_default();
                 chat.running = r.get("running").and_then(Value::as_bool).unwrap_or(false);
+                chat.generation = r.get("execution_generation").and_then(Value::as_i64);
                 if let Some(m) = model_of(r.get("info")) {
                     chat.model = Some(m);
                 }
@@ -1616,6 +1640,7 @@ impl Hermes {
                 let stored = if stored.is_empty() { rt.clone() } else { stored };
                 let mut chat = self.chats.remove(DRAFT).unwrap_or_default();
                 chat.runtime_id = Some(rt.clone());
+                chat.generation = r.get("execution_generation").and_then(Value::as_i64);
                 chat.model = model_of(r.get("info"));
                 let pick = self.draft_model.take().filter(|p| chat.model.as_ref() != Some(p));
                 self.runtime.insert(rt, stored.clone());
@@ -1915,7 +1940,12 @@ impl Hermes {
                 self.slash.query = text;
             }
             Pending::Slash { chat, command, .. } => self.on_command(chat, command, r),
-            Pending::Submit(_) | Pending::Edit { .. } | Pending::Ignore => {}
+            Pending::Submit(key) => {
+                if let (Some(g), Some(chat)) = (r.get("execution_generation").and_then(Value::as_i64), self.chats.get_mut(&key)) {
+                    chat.generation = Some(g);
+                }
+            }
+            Pending::Stop | Pending::Edit { .. } | Pending::Ignore => {}
         }
     }
 
@@ -2042,6 +2072,7 @@ impl Hermes {
             Pending::PushRegister => {
                 self.push_state = if msg.starts_with("HTTP 404") { PushState::NoPlugin } else { PushState::Failed(msg) };
             }
+            Pending::Stop => self.toast(format!("Couldn't stop the reply: {msg}"), true),
             Pending::Ignore => {}
         }
     }
@@ -2117,6 +2148,9 @@ impl Hermes {
             return;
         }
         let Some(key) = self.stored_for(sid) else { return };
+        if let Some(g) = p.get("execution_generation").and_then(Value::as_i64) {
+            self.chats.entry(key.clone()).or_default().generation = Some(g);
+        }
         if kind == "session.info" {
             let chat = self.chats.entry(key).or_default();
             if let Some(m) = model_of(Some(&payload)) {
@@ -2340,6 +2374,33 @@ impl Hermes {
             }
         }
     }
+}
+
+/// A JSON-RPC error as the person reads it: the message, plus what `data` names as the cause.
+/// Hermes 1.0's session socket answers a refused key with a bare `invalid_params` and puts the key
+/// paths in `data.fields` (or `data.field` / `data.detail`).
+fn error_text(err: &Value) -> String {
+    let mut msg = err.get("message").and_then(Value::as_str).unwrap_or("request failed").to_owned();
+    let Some(data) = err.get("data") else { return msg };
+    let mut extra: Vec<String> = Vec::new();
+    if let Some(fields) = data.get("fields").and_then(Value::as_array) {
+        let names: Vec<&str> = fields.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() {
+            extra.push(names.join(", "));
+        }
+    }
+    let field = str_of(data, "field");
+    let detail = str_of(data, "detail");
+    match (field.is_empty(), detail.is_empty()) {
+        (false, false) => extra.push(format!("{field}: {detail}")),
+        (false, true) => extra.push(field),
+        (true, false) => extra.push(detail),
+        (true, true) => {}
+    }
+    if !extra.is_empty() {
+        msg = format!("{msg} ({})", extra.join("; "));
+    }
+    msg
 }
 
 fn str_of(v: &Value, key: &str) -> String {

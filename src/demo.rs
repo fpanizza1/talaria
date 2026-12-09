@@ -591,6 +591,72 @@ mod tests {
     }
 
     #[test]
+    fn the_session_socket_gets_a_submission_id_and_the_sidecar_does_not() {
+        for (canonical, snapshot) in [
+            (false, json!({"session_id": "rt-9", "stored_session_id": "s9", "info": {}})),
+            (true, json!({"session_id": "rt-9", "stored_session_id": "s9", "subscription_id": "sub-1", "execution_generation": 0, "info": {}})),
+        ] {
+            let mut rt = desktop(connected);
+            rt.update(|s, _| {
+                s.open(None);
+                s.composer = rune::TextEdit::new("Hola");
+                s.send();
+            });
+            settle(&mut rt);
+            let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").expect("a session is created")["id"].as_u64().unwrap();
+            let from = rt.state.h.sent.len();
+            answer(&mut rt, create, snapshot);
+            let submit = calls(&rt, from);
+            assert_eq!(submit[0].1, "prompt.submit");
+            let id = submit[0].2.get("submission_id").and_then(Value::as_str);
+            assert_eq!(id.is_some_and(|i| !i.is_empty()), canonical, "{:?}", submit[0].2);
+        }
+    }
+
+    #[test]
+    fn stop_names_the_running_generation_on_the_session_socket() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| {
+            s.open(None);
+            s.composer = rune::TextEdit::new("Hola");
+            s.send();
+        });
+        settle(&mut rt);
+        let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").unwrap()["id"].as_u64().unwrap();
+        answer(&mut rt, create, json!({"session_id": "rt-9", "stored_session_id": "s9", "subscription_id": "sub-1", "execution_generation": 3, "info": {}}));
+        // The turn started: events name its generation.
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "method": "event",
+                "params": {"type": "message.start", "session_id": "rt-9", "execution_generation": 4, "payload": {}}})));
+        });
+        settle(&mut rt);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.stop());
+        let sent = calls(&rt, from);
+        assert_eq!(sent[0].1, "session.interrupt");
+        assert_eq!(sent[0].2["execution_generation"], 4);
+    }
+
+    #[test]
+    fn an_error_names_the_refused_fields() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| {
+            s.open(None);
+            s.composer = rune::TextEdit::new("Hola");
+            s.send();
+        });
+        settle(&mut rt);
+        let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").unwrap()["id"].as_u64().unwrap();
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": create,
+                "error": {"code": 4001, "message": "invalid_params", "data": {"reason": "invalid_params", "fields": ["submission_id"]}}})));
+        });
+        settle(&mut rt);
+        let chat = &rt.state.h.chats[crate::hermes::DRAFT];
+        assert!(matches!(chat.items.last(), Some(crate::hermes::Item::Error(e)) if e.ends_with("invalid_params (submission_id)")));
+    }
+
+    #[test]
     fn progress_shows_tasks_workers_and_context() {
         let mut rt = desktop(progress);
         let chat = &rt.state.h.chats["s1"];
