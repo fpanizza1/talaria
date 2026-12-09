@@ -638,6 +638,50 @@ mod tests {
     }
 
     #[test]
+    fn a_long_model_name_leaves_the_send_button_on_screen() {
+        let mut rt = phone();
+        rt.update(|s, _| s.h.chats.get_mut("s1").unwrap().model = Some(("openrouter".into(), "deepseek/deepseek-v4.1-flash-1017-preview-extended-context".into())));
+        settle(&mut rt);
+        let ([bx, _, bw, _], _) = rt.presented("composer-action").expect("the send button is drawn");
+        let ([cx, _, cw, _], _) = rt.presented("composer").unwrap();
+        assert!(bx + bw <= cx + cw + 14.0, "send button ends at {}, past the message box ({})", bx + bw, cx + cw + 14.0);
+        assert!(bw >= 24.0, "send button keeps its size ({bw})");
+    }
+
+    #[test]
+    fn the_session_socket_switches_models_with_a_fenced_mutation() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| {
+            s.open(None);
+            s.composer = rune::TextEdit::new("Hola");
+            s.send();
+        });
+        settle(&mut rt);
+        let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").unwrap()["id"].as_u64().unwrap();
+        answer(&mut rt, create, json!({"session_id": "rt-9", "stored_session_id": "s9", "subscription_id": "sub-1",
+            "revision": 2, "execution_generation": 1, "info": {"model": "deepseek-flash", "provider": "deepseek"}}));
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.pick_model("openrouter", "anthropic/claude-sonnet-5.5"));
+        let sent = calls(&rt, from);
+        assert_eq!(sent[0].1, "session.mutate");
+        let p = &sent[0].2;
+        assert_eq!((p["operation"].as_str(), p["expected_revision"].as_i64(), p["expected_generation"].as_i64()), (Some("model"), Some(2), Some(1)));
+        assert_eq!(p["payload"], json!({"model": "anthropic/claude-sonnet-5.5", "provider": "openrouter"}));
+        assert!(p["request_id"].as_str().is_some_and(|r| !r.is_empty()));
+        // A stale revision: resent once with the fresh fences the refusal carries.
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": sent[0].0,
+                "error": {"code": 4001, "message": "revision_conflict", "data": {"reason": "revision_conflict", "revision": 5, "execution_generation": 3}}})));
+        });
+        settle(&mut rt);
+        let again = calls(&rt, from + 1);
+        assert_eq!(again[0].1, "session.mutate");
+        assert_eq!((again[0].2["expected_revision"].as_i64(), again[0].2["expected_generation"].as_i64()), (Some(5), Some(3)));
+        answer(&mut rt, again[0].0, json!({"session_id": "rt-9", "operation": "model", "revision": 6}));
+        assert_eq!(rt.state.h.current_model(), Some(("openrouter".into(), "anthropic/claude-sonnet-5.5".into())));
+    }
+
+    #[test]
     fn an_error_names_the_refused_fields() {
         let mut rt = desktop(connected);
         rt.update(|s, _| {

@@ -3734,7 +3734,7 @@ dependencies = [
 
 [[package]]
 name = "talaria"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",

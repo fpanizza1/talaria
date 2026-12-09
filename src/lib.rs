@@ -1499,7 +1499,7 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
     if let Some(m) = chat.and_then(|c| context_meter(c, k)) {
         bar = bar.child(m);
     }
-    let bar = bar.child(action);
+    let bar = bar.child(action.key("composer-action"));
     let composer = col()
         .w_full()
         .gap(6.0)
@@ -1784,9 +1784,12 @@ fn model_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         None if s.h.models.loading => "Loading models…".into(),
         None => "Model".into(),
     };
+    // A long model id gives way (ellipsis) so the send button stays on the bar.
+    let shown = label.clone();
     let trigger = Button::new(label)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
+        .label_with(move |font, ink| text(shown).key("model-label").font(font).color(ink).truncate().shrink())
         .trailing(rune::icon(&CHEVRON_DOWN, 12.0).color(c.text_faint))
         .expanded(s.model_menu)
         .help("Model for this chat")
@@ -1796,7 +1799,8 @@ fn model_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 s.h.load_models();
             }
         })
-        .build(k);
+        .build(k)
+        .shrink();
     let mut menu = rune_kit::Menu::new("model").trigger(trigger).open(s.model_menu).placement(rune_kit::Placement::TopStart).min_width(260.0).max_width(380.0);
     let m = &s.h.models;
     if let Some(e) = &m.error {
@@ -1821,7 +1825,7 @@ fn model_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             }));
         }
     }
-    menu.on_close(|s: &mut State| s.model_menu = false).build(k, layer)
+    menu.on_close(|s: &mut State| s.model_menu = false).build(k, layer).shrink()
 }
 
 static ARROW_UP: rune::Icon = rune::Icon {

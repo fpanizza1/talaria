@@ -223,6 +223,8 @@ pub struct Chat {
     /// Hermes 1.0's session socket: the execution generation its last snapshot, receipt or event
     /// named. `session.interrupt` there must name it (a stale one is refused).
     generation: Option<i64>,
+    /// The session's revision there: `session.mutate` is fenced on it.
+    revision: Option<i64>,
 }
 
 impl Chat {
@@ -413,7 +415,7 @@ enum Pending {
     ModelOptions,
     /// `config.set model` for a chat: what it was before (to undo a refusal), and whether the
     /// chat's queued first message waits for it (a new chat's pick lands before its first turn).
-    ModelSet { chat: String, before: Option<(String, String)>, flush: bool },
+    ModelSet { chat: String, before: Option<(String, String)>, flush: bool, retried: bool },
     /// A truncating `prompt.submit` (an edited message), with its params for a resend.
     Edit { chat: String, params: Value },
     /// A `session.undo`, and how many more turns the rewind still drops after it.
@@ -606,6 +608,8 @@ pub struct Hermes {
     canonical: bool,
     /// Unique per connection, so submission ids never repeat across reconnects or launches.
     conn_nonce: u128,
+    /// The `error.data` of the error being handled (a refused fence carries the fresh values).
+    error_data: Value,
     /// Runtime ids of chats resumed only to be renamed (their history isn't loaded).
     title_runtime: HashMap<String, String>,
     pub toast: Option<Toast>,
@@ -697,6 +701,7 @@ impl Hermes {
             list_retried: false,
             canonical: false,
             conn_nonce: 0,
+            error_data: Value::Null,
             title_runtime: HashMap::new(),
             toast: None,
             search_query: String::new(),
@@ -1444,13 +1449,38 @@ impl Hermes {
 
     fn set_model(&mut self, chat: &str, (provider, model): (String, String), flush: bool) {
         let Some(c) = self.chats.get_mut(chat) else { return };
-        let Some(rt) = c.runtime_id.clone() else { return };
-        let before = c.model.replace((provider.clone(), model.clone()));
-        self.call(
-            "config.set",
-            json!({"session_id": rt, "key": "model", "value": format!("{model} --provider {provider} --session")}),
-            Pending::ModelSet { chat: chat.to_owned(), before, flush },
-        );
+        if c.runtime_id.is_none() {
+            return;
+        }
+        let before = c.model.replace((provider, model));
+        self.send_model(chat, before, flush, false);
+    }
+
+    /// Sends the chat's picked model: `config.set` on the TUI sidecar; on Hermes 1.0's session
+    /// socket (which refuses that with `use_session_mutation_model`) the revision-fenced
+    /// `session.mutate` operation `model`.
+    fn send_model(&mut self, chat: &str, before: Option<(String, String)>, flush: bool, retried: bool) {
+        let Some(c) = self.chats.get(chat) else { return };
+        let (Some(rt), Some((provider, model))) = (c.runtime_id.clone(), c.model.clone()) else { return };
+        let why = Pending::ModelSet { chat: chat.to_owned(), before, flush, retried };
+        if self.canonical {
+            let mut payload = json!({"model": model});
+            if !provider.is_empty() {
+                payload["provider"] = json!(provider);
+            }
+            let request = format!("talaria-{}-{}", self.conn_nonce, self.next_id);
+            let params = json!({
+                "session_id": rt,
+                "request_id": request,
+                "expected_revision": c.revision.unwrap_or(0),
+                "expected_generation": c.generation.unwrap_or(0),
+                "operation": "model",
+                "payload": payload,
+            });
+            self.call("session.mutate", params, why);
+        } else {
+            self.call("config.set", json!({"session_id": rt, "key": "model", "value": format!("{model} --provider {provider} --session")}), why);
+        }
     }
 
     /// The last message's time for every chat (REST only: the socket's `session.list` lacks it),
@@ -1566,7 +1596,10 @@ impl Hermes {
                 let Some(id) = id.as_u64() else { return };
                 let Some(why) = self.pending.remove(&id) else { return };
                 match v.get("error") {
-                    Some(err) => self.on_error(why, error_text(err)),
+                    Some(err) => {
+                        self.error_data = err.get("data").cloned().unwrap_or(Value::Null);
+                        self.on_error(why, error_text(err));
+                    }
                     None => self.on_result(why, v.get("result").cloned().unwrap_or(Value::Null)),
                 }
             }
@@ -1619,6 +1652,7 @@ impl Hermes {
                 chat.items = r.get("messages").and_then(Value::as_array).map(|m| transcript(m)).unwrap_or_default();
                 chat.running = r.get("running").and_then(Value::as_bool).unwrap_or(false);
                 chat.generation = r.get("execution_generation").and_then(Value::as_i64);
+                chat.revision = r.get("revision").and_then(Value::as_i64);
                 if let Some(m) = model_of(r.get("info")) {
                     chat.model = Some(m);
                 }
@@ -1641,6 +1675,7 @@ impl Hermes {
                 let mut chat = self.chats.remove(DRAFT).unwrap_or_default();
                 chat.runtime_id = Some(rt.clone());
                 chat.generation = r.get("execution_generation").and_then(Value::as_i64);
+                chat.revision = r.get("revision").and_then(Value::as_i64);
                 chat.model = model_of(r.get("info"));
                 let pick = self.draft_model.take().filter(|p| chat.model.as_ref() != Some(p));
                 self.runtime.insert(rt, stored.clone());
@@ -1706,7 +1741,10 @@ impl Hermes {
                 let (prov, model) = (str_of(&r, "provider"), str_of(&r, "model"));
                 self.models.default = (!model.is_empty()).then_some((prov, model));
             }
-            Pending::ModelSet { chat, before, flush } => {
+            Pending::ModelSet { chat, before, flush, .. } => {
+                if let (Some(rev), Some(c)) = (r.get("revision").and_then(Value::as_i64), self.chats.get_mut(&chat)) {
+                    c.revision = Some(rev);
+                }
                 if r.get("confirm_required").and_then(Value::as_bool) == Some(true) {
                     // An expensive model the backend wants confirmed: not switched.
                     let why = str_of(&r, "confirm_message");
@@ -2005,7 +2043,17 @@ impl Hermes {
                 self.models.loaded = true;
                 self.models.error = Some(msg);
             }
-            Pending::ModelSet { chat, before, flush } => {
+            Pending::ModelSet { chat, before, flush, retried } => {
+                // A stale fence: the refusal carries the session's current revision and
+                // generation, so resend once with them.
+                let fresh = (self.error_data.get("revision").and_then(Value::as_i64), self.error_data.get("execution_generation").and_then(Value::as_i64));
+                if !retried && self.canonical && (fresh.0.is_some() || fresh.1.is_some()) {
+                    if let Some(c) = self.chats.get_mut(&chat) {
+                        c.revision = fresh.0.or(c.revision);
+                        c.generation = fresh.1.or(c.generation);
+                    }
+                    return self.send_model(&chat, before, flush, true);
+                }
                 if let Some(c) = self.chats.get_mut(&chat) {
                     c.model = before;
                 }
