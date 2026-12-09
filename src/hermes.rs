@@ -916,6 +916,29 @@ impl Hermes {
     /// Runs a slash command in a live chat: `slash.exec`, which says when a command must go
     /// through `command.dispatch` instead (skills).
     fn run_command(&mut self, chat: &str, rt: &str, command: String) {
+        // Hermes 1.0's gateway refuses the commands a client runs itself (`unsupported_command`):
+        // the ones this app has a control for run here instead.
+        let name = command.trim_start().trim_start_matches('/').split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        match name.as_str() {
+            "branch" | "fork" => {
+                if !self.can_fork(chat) {
+                    return self.command_done(chat, &command, "The chat can't be forked right now".into(), true);
+                }
+                let turns = self.chats.get(chat).map(Chat::turns).unwrap_or(0);
+                self.command_done(chat, &command, "Forking into a new chat…".into(), false);
+                return self.fork(chat, turns);
+            }
+            "stop" => {
+                self.command_done(chat, &command, String::new(), false);
+                let mut params = json!({"session_id": rt});
+                if self.canonical {
+                    params["execution_generation"] = json!(self.chats.get(chat).and_then(|c| c.generation).unwrap_or(0));
+                }
+                self.call("session.interrupt", params, Pending::Stop);
+                return;
+            }
+            _ => {}
+        }
         self.call("slash.exec", json!({"session_id": rt, "command": command}), Pending::Slash { chat: chat.to_owned(), command, dispatch: false });
     }
 
@@ -2116,7 +2139,10 @@ impl Hermes {
             }
             // `slash.exec` refuses skills (and some commands) with a pointer to `command.dispatch`.
             Pending::Slash { chat, command, dispatch: false } if msg.contains("command.dispatch") => self.dispatch_command(&chat, command),
-            Pending::Slash { chat, command, .. } => self.command_done(&chat, &command, msg, true),
+            Pending::Slash { chat, command, .. } => {
+                let msg = unsupported_text(&command, &msg).unwrap_or(msg);
+                self.command_done(&chat, &command, msg, true)
+            }
             Pending::PushRegister => {
                 self.push_state = if msg.starts_with("HTTP 404") { PushState::NoPlugin } else { PushState::Failed(msg) };
             }
@@ -2449,6 +2475,16 @@ fn error_text(err: &Value) -> String {
         msg = format!("{msg} ({})", extra.join("; "));
     }
     msg
+}
+
+/// The gateway's bare `unsupported_command` (a terminal-only or client-side command, maybe with
+/// its hint in parentheses, from `error_text`) as a sentence naming the command.
+fn unsupported_text(command: &str, msg: &str) -> Option<String> {
+    let rest = msg.strip_prefix("unsupported_command")?;
+    let name = command.trim_start().split_whitespace().next().unwrap_or(command);
+    let hint = rest.trim().strip_prefix('(').and_then(|h| h.strip_suffix(')')).unwrap_or("").trim();
+    let base = format!("{name} isn't available in this app");
+    Some(if hint.is_empty() { base } else { format!("{base}. {hint}") })
 }
 
 fn str_of(v: &Value, key: &str) -> String {

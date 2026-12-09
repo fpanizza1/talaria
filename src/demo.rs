@@ -637,6 +637,49 @@ mod tests {
         assert_eq!(sent[0].2["execution_generation"], 4);
     }
 
+    fn last_command(rt: &Runtime<State>) -> (String, bool, bool) {
+        rt.state.h.chats["s1"].items.iter().rev().find_map(|i| match i {
+            crate::hermes::Item::Command { output, error, done, .. } => Some((output.clone(), *error, *done)),
+            _ => None,
+        }).expect("a command line")
+    }
+
+    #[test]
+    fn fork_and_branch_commands_fork_the_chat_here() {
+        for typed in ["/fork", "/branch"] {
+            let mut rt = desktop(exchanges);
+            let from = rt.state.h.sent.len();
+            rt.update(|s, _| s.h.send(typed.into()));
+            let sent = calls(&rt, from);
+            assert_eq!(sent.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["session.branch"], "{typed} never goes to slash.exec");
+            assert_eq!(sent[0].2["session_id"], "rt-1");
+            let (_, error, done) = last_command(&rt);
+            assert!(done && !error);
+        }
+    }
+
+    #[test]
+    fn stop_command_interrupts_the_turn() {
+        let mut rt = desktop(exchanges);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.send("/stop".into()));
+        assert_eq!(calls(&rt, from).iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["session.interrupt"]);
+    }
+
+    #[test]
+    fn an_unsupported_command_reads_as_a_sentence() {
+        let mut rt = desktop(exchanges);
+        rt.update(|s, _| s.h.send("/mcp".into()));
+        let id = rt.state.h.last_id();
+        rt.update(|s, _| s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": id, "error": {"code": 4000, "message": "unsupported_command"}}))));
+        assert_eq!(last_command(&rt), ("/mcp isn't available in this app".into(), true, true));
+        rt.update(|s, _| s.h.send("/worktree".into()));
+        let id = rt.state.h.last_id();
+        rt.update(|s, _| s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": id, "error": {"code": 4000, "message": "unsupported_command",
+            "data": {"detail": "Start in a fresh worktree with `hermes -w`."}}}))));
+        assert_eq!(last_command(&rt).0, "/worktree isn't available in this app. Start in a fresh worktree with `hermes -w`.");
+    }
+
     #[test]
     fn a_long_model_name_leaves_the_send_button_on_screen() {
         let mut rt = phone();
