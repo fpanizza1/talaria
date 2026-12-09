@@ -420,8 +420,13 @@ enum Pending {
     Edit { chat: String, params: Value },
     /// A `session.undo`, and how many more turns the rewind still drops after it.
     Undo { chat: String, remaining: usize },
-    /// `session.branch` of a chat, to keep its first `keep_turns` user turns.
-    Branch { parent: String, keep_turns: usize },
+    /// Hermes 1.0: a fresh snapshot of a chat about to be forked part-way, for the stored row
+    /// its first `keep_turns` user turns end at.
+    BranchRows { fork: Fork, keep_turns: usize },
+    /// The fork itself: `session.branch`, or on Hermes 1.0 `session.mutate` operation `branch`.
+    Branch(Fork),
+    /// `process.stop`: the rest of a `/stop` on Hermes 1.0, and whether it also stopped a reply.
+    StopWork { chat: String, command: String, replying: bool },
     /// A page of `/api/sessions`, for each chat's last activity time.
     Activity(usize),
     CronList,
@@ -453,6 +458,22 @@ enum Pending {
     /// `slash.exec` (or `command.dispatch`, `dispatch`) of a command in a chat.
     Slash { chat: String, command: String, dispatch: bool },
     Ignore,
+}
+
+/// A fork on the wire.
+#[derive(Clone)]
+struct Fork {
+    parent: String,
+    /// Keep only the first so many user turns; `None` keeps the whole chat.
+    keep_turns: Option<usize>,
+    /// The new chat's title, when the user gave one.
+    name: String,
+    /// The `/fork` that asked for it, to settle its line in the chat.
+    command: Option<String>,
+    /// Hermes 1.0: the stored row the fork ends at (`None`: the whole chat).
+    through: Option<i64>,
+    /// Already resent once with fresh fences.
+    retried: bool,
 }
 
 /// A banner at the foot of the sidebar: what just happened, or what went wrong.
@@ -922,20 +943,36 @@ impl Hermes {
         match name.as_str() {
             "branch" | "fork" => {
                 if !self.can_fork(chat) {
-                    return self.command_done(chat, &command, "The chat can't be forked right now".into(), true);
+                    let why = if self.canonical && self.chats.get(chat).is_some_and(|c| c.running) {
+                        "Wait for the reply to finish, then fork the chat"
+                    } else {
+                        "The chat can't be forked right now"
+                    };
+                    return self.command_done(chat, &command, why.into(), true);
                 }
-                let turns = self.chats.get(chat).map(Chat::turns).unwrap_or(0);
-                self.command_done(chat, &command, "Forking into a new chat…".into(), false);
-                return self.fork(chat, turns);
+                // `--here` is for messaging threads: a fork always opens here.
+                let arg = command.trim_start().split_once(char::is_whitespace).map(|(_, a)| a.trim()).unwrap_or("");
+                let name = match arg.split_once(char::is_whitespace) {
+                    _ if arg == "--here" => "",
+                    Some(("--here", rest)) => rest.trim(),
+                    _ => arg,
+                };
+                let name = name.to_owned();
+                return self.start_fork(Fork { parent: chat.to_owned(), keep_turns: None, name, command: Some(command), through: None, retried: false });
             }
-            "stop" => {
-                self.command_done(chat, &command, String::new(), false);
-                let mut params = json!({"session_id": rt});
-                if self.canonical {
-                    params["execution_generation"] = json!(self.chats.get(chat).and_then(|c| c.generation).unwrap_or(0));
+            // The reply, then this session's background processes and workers. The older sidecar's
+            // `process.stop` kills every chat's processes, so there only a reply is stopped here.
+            "stop" if self.canonical => {
+                let replying = self.chats.get(chat).is_some_and(|c| c.running);
+                if replying {
+                    self.interrupt(chat);
                 }
-                self.call("session.interrupt", params, Pending::Stop);
+                self.call("process.stop", json!({"session_id": rt}), Pending::StopWork { chat: chat.to_owned(), command, replying });
                 return;
+            }
+            "stop" if self.chats.get(chat).is_some_and(|c| c.running) => {
+                self.interrupt(chat);
+                return self.command_done(chat, &command, "Stopped the reply".into(), false);
             }
             _ => {}
         }
@@ -1026,8 +1063,14 @@ impl Hermes {
         self.call("complete.slash", params, Pending::SlashComplete(text.to_owned()));
     }
 
+    /// Stops the reply in the open chat.
     pub fn stop(&mut self) {
-        let Some(chat) = self.current() else { return };
+        let chat = self.selected.clone().unwrap_or_default();
+        self.interrupt(&chat);
+    }
+
+    fn interrupt(&mut self, chat: &str) {
+        let Some(chat) = self.chats.get(chat) else { return };
         if let Some(rt) = chat.runtime_id.clone() {
             let mut params = json!({"session_id": rt});
             if self.canonical {
@@ -1072,10 +1115,12 @@ impl Hermes {
             && self.chats.get(chat).is_some_and(|c| c.runtime_id.is_some() && !c.running && !c.rewinding && !c.loading && c.queued.is_empty())
     }
 
-    /// Whether a chat can be forked now: it is live (a running turn is fine: the fork copies
-    /// what is stored so far).
+    /// Whether a chat can be forked now: it is live. A running turn is fine on the older sidecar
+    /// (the fork copies what is stored so far); Hermes 1.0 forks only an idle chat.
     pub fn can_fork(&self, chat: &str) -> bool {
-        self.conn == Conn::Connected && !self.forking && self.chats.get(chat).is_some_and(|c| c.runtime_id.is_some() && !c.rewinding && !c.loading)
+        self.conn == Conn::Connected
+            && !self.forking
+            && self.chats.get(chat).is_some_and(|c| c.runtime_id.is_some() && !c.rewinding && !c.loading && !(self.canonical && c.running))
     }
 
     /// Replaces user message `index` with `text`: the backend drops that turn and everything
@@ -1135,14 +1180,71 @@ impl Hermes {
     }
 
     /// Forks a chat into a new one holding its first `keep_turns` user turns (and their
-    /// replies): `session.branch`, then a rewind of the new chat past that point.
+    /// replies): `session.branch`, then a rewind of the new chat past that point. Hermes 1.0
+    /// copies up to a stored row instead.
     pub fn fork(&mut self, chat_id: &str, keep_turns: usize) {
-        if !self.can_fork(chat_id) {
+        self.start_fork(Fork { parent: chat_id.to_owned(), keep_turns: Some(keep_turns), name: String::new(), command: None, through: None, retried: false });
+    }
+
+    fn start_fork(&mut self, fork: Fork) {
+        if !self.can_fork(&fork.parent) {
             return;
         }
-        let rt = self.chats[chat_id].runtime_id.clone().unwrap();
         self.forking = true;
-        self.call("session.branch", json!({"session_id": rt}), Pending::Branch { parent: chat_id.to_owned(), keep_turns });
+        match fork.keep_turns {
+            // Messages sent since the chat was opened have no row id here: read them afresh.
+            Some(keep_turns) if self.canonical => {
+                self.call("session.resume", json!({"session_id": fork.parent}), Pending::BranchRows { fork, keep_turns });
+            }
+            _ => self.send_fork(fork),
+        }
+    }
+
+    fn send_fork(&mut self, fork: Fork) {
+        let Some(rt) = self.chats.get(&fork.parent).and_then(|c| c.runtime_id.clone()) else {
+            return self.fork_failed(&fork, "The chat isn't open".into());
+        };
+        if self.canonical {
+            let mut payload = json!({});
+            if !fork.name.is_empty() {
+                payload["title"] = json!(fork.name);
+            }
+            if let Some(row) = fork.through {
+                payload["through_message_id"] = json!(row);
+            }
+            let parent = fork.parent.clone();
+            self.mutate(&parent, "branch", payload, Pending::Branch(fork));
+        } else {
+            let mut params = json!({"session_id": rt});
+            if !fork.name.is_empty() {
+                params["name"] = json!(fork.name);
+            }
+            self.call("session.branch", params, Pending::Branch(fork));
+        }
+    }
+
+    /// A fork's end, told where it was asked for: on the `/fork` line, or in the popup.
+    fn fork_failed(&mut self, fork: &Fork, why: String) {
+        self.forking = false;
+        match &fork.command {
+            Some(command) => self.command_done(&fork.parent, command, format!("Couldn't fork the chat: {why}"), true),
+            None => self.flash = Some(("Couldn't fork the chat".into(), why, true)),
+        }
+    }
+
+    /// Lists a new fork and opens it.
+    fn fork_opened(&mut self, fork: &Fork, stored: String, title: String, message_count: u64) {
+        self.forking = false;
+        let (source, preview) = self.row(&fork.parent).map(|p| (p.source.clone(), p.preview.clone())).unwrap_or_else(|| ("gui".into(), String::new()));
+        self.sessions.retain(|s| s.id != stored);
+        self.sessions.insert(0, SessionRow { id: stored.clone(), title, preview, source, started_at: now(), message_count });
+        self.activity.insert(stored.clone(), now());
+        if let Some(command) = &fork.command {
+            self.command_done(&fork.parent, command, "Forked into a new chat".into(), false);
+        }
+        let title = self.row(&stored).map(|r| r.display_title().to_owned()).unwrap_or_default();
+        self.open_request = Some(stored);
+        self.flash = Some(("Chat forked".into(), title, false));
     }
 
     /// Something went wrong mid-rewrite: reload the chat as the backend has it.
@@ -1479,6 +1581,34 @@ impl Hermes {
         self.send_model(chat, before, flush, false);
     }
 
+    /// Hermes 1.0's `session.mutate` of a live chat, fenced on its revision and generation.
+    fn mutate(&mut self, chat: &str, operation: &str, payload: Value, why: Pending) {
+        let Some(c) = self.chats.get(chat) else { return };
+        let params = json!({
+            "session_id": c.runtime_id,
+            "request_id": format!("talaria-{}-{}", self.conn_nonce, self.next_id),
+            "expected_revision": c.revision.unwrap_or(0),
+            "expected_generation": c.generation.unwrap_or(0),
+            "operation": operation,
+            "payload": payload,
+        });
+        self.call("session.mutate", params, why);
+    }
+
+    /// After a refused `session.mutate`: takes the current revision and generation the refusal
+    /// carries. Whether it named any (the fence was stale: resend once).
+    fn refresh_fences(&mut self, chat: &str) -> bool {
+        let (revision, generation) = (self.error_data.get("revision").and_then(Value::as_i64), self.error_data.get("execution_generation").and_then(Value::as_i64));
+        if !self.canonical || (revision.is_none() && generation.is_none()) {
+            return false;
+        }
+        if let Some(c) = self.chats.get_mut(chat) {
+            c.revision = revision.or(c.revision);
+            c.generation = generation.or(c.generation);
+        }
+        true
+    }
+
     /// Sends the chat's picked model: `config.set` on the TUI sidecar; on Hermes 1.0's session
     /// socket (which refuses that with `use_session_mutation_model`) the revision-fenced
     /// `session.mutate` operation `model`.
@@ -1491,16 +1621,7 @@ impl Hermes {
             if !provider.is_empty() {
                 payload["provider"] = json!(provider);
             }
-            let request = format!("talaria-{}-{}", self.conn_nonce, self.next_id);
-            let params = json!({
-                "session_id": rt,
-                "request_id": request,
-                "expected_revision": c.revision.unwrap_or(0),
-                "expected_generation": c.generation.unwrap_or(0),
-                "operation": "model",
-                "payload": payload,
-            });
-            self.call("session.mutate", params, why);
+            self.mutate(chat, "model", payload, why);
         } else {
             self.call("config.set", json!({"session_id": rt, "key": "model", "value": format!("{model} --provider {provider} --session")}), why);
         }
@@ -1945,42 +2066,68 @@ impl Hermes {
                     }
                 }
             }
-            Pending::Branch { parent, keep_turns } => {
-                self.forking = false;
+            Pending::BranchRows { mut fork, keep_turns } => {
+                if let Some(c) = self.chats.get_mut(&fork.parent) {
+                    c.revision = r.get("revision").and_then(Value::as_i64).or(c.revision);
+                    c.generation = r.get("execution_generation").and_then(Value::as_i64).or(c.generation);
+                }
+                let rows = r.get("messages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                match turns_end(rows, keep_turns) {
+                    Ok(through) => {
+                        fork.through = through;
+                        self.send_fork(fork);
+                    }
+                    Err(()) => self.fork_failed(&fork, "This part of the chat isn't saved yet".into()),
+                }
+            }
+            Pending::Branch(fork) => {
+                // Hermes 1.0 names the new chat only: opening it loads the transcript.
+                let child = str_of(&r, "branched_session_id");
+                if !child.is_empty() {
+                    if let (Some(rev), Some(c)) = (r.get("revision").and_then(Value::as_i64), self.chats.get_mut(&fork.parent)) {
+                        c.revision = Some(rev);
+                    }
+                    let count = r.get("copied_messages").and_then(Value::as_u64).unwrap_or(0);
+                    self.fork_opened(&fork, child, fork.name.clone(), count);
+                    self.refresh_list(); // the backend titled it
+                    return;
+                }
                 let rt = str_of(&r, "session_id");
                 let stored = str_of(&r, "stored_session_id");
                 if rt.is_empty() || stored.is_empty() {
-                    self.flash = Some(("Couldn't fork the chat".into(), "The backend didn't open the new chat".into(), true));
-                    return;
+                    return self.fork_failed(&fork, "The backend didn't open the new chat".into());
                 }
                 let chat = Chat {
                     runtime_id: Some(rt.clone()),
                     items: r.get("messages").and_then(Value::as_array).map(|m| transcript(m)).unwrap_or_default(),
-                    model: model_of(r.get("info")).or_else(|| self.chats.get(&parent).and_then(|c| c.model.clone())),
+                    model: model_of(r.get("info")).or_else(|| self.chats.get(&fork.parent).and_then(|c| c.model.clone())),
                     ..Default::default()
                 };
                 // The backend copies only what it stored: a parent with fewer turns than shown keeps them all.
-                let rewind = chat.turns() > keep_turns;
+                let rewind = fork.keep_turns.filter(|keep| chat.turns() > *keep);
                 self.runtime.insert(rt, stored.clone());
                 self.chats.insert(stored.clone(), chat);
-                let source = self.row(&parent).map(|p| p.source.clone()).unwrap_or_else(|| "gui".into());
-                let preview = self.row(&parent).map(|p| p.preview.clone()).unwrap_or_default();
-                self.sessions.retain(|s| s.id != stored);
-                self.sessions.insert(0, SessionRow {
-                    id: stored.clone(),
-                    title: str_of(&r, "title"),
-                    preview,
-                    source,
-                    started_at: now(),
-                    message_count: r.get("message_count").and_then(Value::as_u64).unwrap_or(0),
-                });
-                self.activity.insert(stored.clone(), now());
-                if rewind {
-                    self.rewind(&stored, keep_turns);
+                self.fork_opened(&fork, stored.clone(), str_of(&r, "title"), r.get("message_count").and_then(Value::as_u64).unwrap_or(0));
+                if let Some(keep) = rewind {
+                    self.rewind(&stored, keep);
                 }
-                self.open_request = Some(stored.clone());
-                let title = self.row(&stored).map(|r| r.display_title().to_owned()).unwrap_or_default();
-                self.flash = Some(("Chat forked".into(), title, false));
+            }
+            Pending::StopWork { chat, command, replying } => {
+                let count = |key: &str, one: &str, many: &str| match r.get(key).and_then(Value::as_u64).unwrap_or(0) {
+                    0 => None,
+                    1 => Some(format!("1 {one}")),
+                    n => Some(format!("{n} {many}")),
+                };
+                let stopped: Vec<String> = [
+                    replying.then(|| "the reply".to_owned()),
+                    count("killed", "background process", "background processes"),
+                    count("delegations", "worker", "workers"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let out = if stopped.is_empty() { "Nothing was running".into() } else { format!("Stopped {}", stopped.join(", ")) };
+                self.command_done(&chat, &command, out, false);
             }
             Pending::PushRegister => self.push_state = PushState::On,
             Pending::SlashComplete(text) => {
@@ -2048,10 +2195,16 @@ impl Hermes {
                 self.toast(format!("Couldn't rewind: {msg}"), true);
                 self.resync(&chat);
             }
-            Pending::Branch { .. } => {
-                self.forking = false;
-                self.flash = Some(("Couldn't fork the chat".into(), msg, true));
+            Pending::BranchRows { fork, .. } => self.fork_failed(&fork, msg),
+            Pending::Branch(mut fork) => {
+                if !fork.retried && self.refresh_fences(&fork.parent) {
+                    fork.retried = true;
+                    return self.send_fork(fork);
+                }
+                let busy = msg.starts_with("session_busy");
+                self.fork_failed(&fork, if busy { "Hermes is still working in it".into() } else { msg });
             }
+            Pending::StopWork { chat, command, .. } => self.command_done(&chat, &command, format!("Couldn't stop the background work: {msg}"), true),
             Pending::TitleResume { .. } | Pending::Title(_) => {
                 self.toast(format!("Couldn't rename: {msg}"), true);
                 self.refresh_list();
@@ -2069,12 +2222,7 @@ impl Hermes {
             Pending::ModelSet { chat, before, flush, retried } => {
                 // A stale fence: the refusal carries the session's current revision and
                 // generation, so resend once with them.
-                let fresh = (self.error_data.get("revision").and_then(Value::as_i64), self.error_data.get("execution_generation").and_then(Value::as_i64));
-                if !retried && self.canonical && (fresh.0.is_some() || fresh.1.is_some()) {
-                    if let Some(c) = self.chats.get_mut(&chat) {
-                        c.revision = fresh.0.or(c.revision);
-                        c.generation = fresh.1.or(c.generation);
-                    }
+                if !retried && self.refresh_fences(&chat) {
                     return self.send_model(&chat, before, flush, true);
                 }
                 if let Some(c) = self.chats.get_mut(&chat) {
@@ -2587,6 +2735,19 @@ fn transcript(messages: &[Value]) -> Vec<Item> {
         }
     }
     items
+}
+
+/// The stored row the first `keep` user turns of a transcript end at: `None` when they are all
+/// of it, an error when that row has no id.
+fn turns_end(messages: &[Value], keep: usize) -> Result<Option<i64>, ()> {
+    let mut turns = 0;
+    for (i, m) in messages.iter().enumerate() {
+        turns += transcript(std::slice::from_ref(m)).iter().filter(|i| matches!(i, Item::User { .. })).count();
+        if turns > keep {
+            return messages[..i].iter().rev().find_map(|m| m.get("row_id").and_then(Value::as_i64)).map(Some).ok_or(());
+        }
+    }
+    Ok(None)
 }
 
 fn now() -> f64 {

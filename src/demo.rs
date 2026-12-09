@@ -644,26 +644,133 @@ mod tests {
         }).expect("a command line")
     }
 
+    fn refuse(rt: &mut Runtime<State>, id: u64, error: Value) {
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": id, "error": error})));
+        });
+        settle(rt);
+    }
+
+    fn stored_rows() -> Value {
+        json!([
+            {"role": "user", "text": "one", "row_id": 11},
+            {"role": "assistant", "text": "first", "row_id": 13},
+            {"role": "user", "text": "two", "row_id": 14},
+            {"role": "assistant", "text": "second", "row_id": 15},
+        ])
+    }
+
+    /// The two-exchange chat on Hermes 1.0's session socket.
+    fn exchanges_1_0(s: &mut State) {
+        connected(s);
+        s.open(Some("s1".into()));
+        let id = s.h.last_id(); // session.resume
+        feed(s, json!({"jsonrpc": "2.0", "id": id, "result": {"session_id": "s1", "subscription_id": "sub-1", "revision": 2,
+            "execution_generation": 1, "messages": stored_rows(), "info": {}}}));
+    }
+
     #[test]
     fn fork_and_branch_commands_fork_the_chat_here() {
-        for typed in ["/fork", "/branch"] {
+        for (typed, name) in [("/fork", None), ("/branch", None), ("/branch --here", None), ("/branch side quest", Some("side quest"))] {
             let mut rt = desktop(exchanges);
             let from = rt.state.h.sent.len();
             rt.update(|s, _| s.h.send(typed.into()));
             let sent = calls(&rt, from);
             assert_eq!(sent.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["session.branch"], "{typed} never goes to slash.exec");
             assert_eq!(sent[0].2["session_id"], "rt-1");
-            let (_, error, done) = last_command(&rt);
-            assert!(done && !error);
+            assert_eq!(sent[0].2.get("name").and_then(Value::as_str), name);
+            assert!(!last_command(&rt).2, "still forking");
+            // More turns than are shown (a skill's): the fork keeps them all.
+            let mut rows = stored_rows().as_array().unwrap().clone();
+            rows.extend([json!({"role": "user", "text": "a skill's prompt"}), json!({"role": "assistant", "text": "its reply"})]);
+            let from = rt.state.h.sent.len();
+            answer(&mut rt, sent[0].0, json!({"session_id": "rt-2", "stored_session_id": "s1b", "title": "t", "messages": rows}));
+            assert!(calls(&rt, from).iter().all(|c| c.1 != "session.undo"));
+            assert_eq!(rt.state.h.chats["s1b"].turns(), 3);
+            assert_eq!(rt.state.h.selected.as_deref(), Some("s1b"));
+            assert_eq!(last_command(&rt), ("Forked into a new chat".into(), false, true));
         }
     }
 
     #[test]
-    fn stop_command_interrupts_the_turn() {
+    fn a_refused_fork_command_says_so_on_its_line() {
         let mut rt = desktop(exchanges);
+        rt.update(|s, _| s.h.send("/fork".into()));
+        let id = rt.state.h.last_id();
+        refuse(&mut rt, id, json!({"code": 5000, "message": "no room"}));
+        assert_eq!(last_command(&rt), ("Couldn't fork the chat: no room".into(), true, true));
+        assert!(!rt.state.h.forking);
+    }
+
+    #[test]
+    fn the_session_socket_forks_with_a_fenced_mutation() {
+        let mut rt = desktop(exchanges_1_0);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.send("/fork side quest".into()));
+        let sent = calls(&rt, from);
+        assert_eq!(sent[0].1, "session.mutate");
+        let p = &sent[0].2;
+        assert_eq!((p["operation"].as_str(), p["expected_revision"].as_i64(), p["expected_generation"].as_i64()), (Some("branch"), Some(2), Some(1)));
+        assert_eq!(p["payload"], json!({"title": "side quest"}));
+        // A stale fence: resent once, then the refusal stands.
+        let stale = json!({"code": 4001, "message": "revision_conflict", "data": {"reason": "revision_conflict", "revision": 5, "execution_generation": 3}});
+        refuse(&mut rt, sent[0].0, stale);
+        let again = calls(&rt, from + 1);
+        assert_eq!((again[0].2["expected_revision"].as_i64(), again[0].2["expected_generation"].as_i64()), (Some(5), Some(3)));
+        assert_ne!(again[0].2["request_id"], p["request_id"]);
+        let from = rt.state.h.sent.len();
+        answer(&mut rt, again[0].0, json!({"session_id": "s1", "operation": "branch", "revision": 6, "branched_session_id": "s1b", "copied_messages": 4}));
+        assert_eq!(last_command(&rt), ("Forked into a new chat".into(), false, true));
+        assert_eq!(rt.state.h.selected.as_deref(), Some("s1b"));
+        assert!(!rt.state.h.forking);
+        assert!(calls(&rt, from).iter().any(|c| c.1 == "session.resume" && c.2["session_id"] == "s1b"), "the new chat loads");
+    }
+
+    #[test]
+    fn the_session_socket_forks_part_way_at_a_stored_row() {
+        let mut rt = desktop(exchanges_1_0);
+        for (keep, payload) in [(1, json!({"through_message_id": 13})), (2, json!({}))] {
+            let from = rt.state.h.sent.len();
+            rt.update(|s, _| s.h.fork("s1", keep));
+            let read = calls(&rt, from);
+            assert_eq!(read[0].1, "session.resume");
+            answer(&mut rt, read[0].0, json!({"session_id": "s1", "subscription_id": "sub-1", "revision": 8, "execution_generation": 4, "messages": stored_rows()}));
+            let sent = calls(&rt, from + 1);
+            assert_eq!((sent[0].1.as_str(), &sent[0].2["payload"], sent[0].2["expected_revision"].as_i64()), ("session.mutate", &payload, Some(8)));
+            refuse(&mut rt, sent[0].0, json!({"code": 4001, "message": "session_busy"}));
+            assert!(!rt.state.h.forking);
+        }
+    }
+
+    #[test]
+    fn stop_command_stops_the_reply_and_the_background_work() {
+        let mut rt = desktop(exchanges_1_0);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.send("/stop".into()));
+        let sent = calls(&rt, from);
+        assert_eq!(sent.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["process.stop"], "an idle chat has no reply to interrupt");
+        assert_eq!(sent[0].2, json!({"session_id": "s1"}));
+        answer(&mut rt, sent[0].0, json!({"killed": 0, "delegations": 0}));
+        assert_eq!(last_command(&rt).0, "Nothing was running");
+
+        rt.update(|s, _| s.h.send("hello".into()));
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.send("/stop".into()));
+        let sent = calls(&rt, from);
+        assert_eq!(sent.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["session.interrupt", "process.stop"]);
+        assert_eq!(sent[0].2["execution_generation"], 1);
+        answer(&mut rt, sent[1].0, json!({"killed": 2, "delegations": 1}));
+        assert_eq!(last_command(&rt).0, "Stopped the reply, 2 background processes, 1 worker");
+    }
+
+    #[test]
+    fn stop_command_on_the_sidecar_never_reaches_other_chats() {
+        let mut rt = desktop(exchanges);
+        rt.update(|s, _| s.h.send("hello".into()));
         let from = rt.state.h.sent.len();
         rt.update(|s, _| s.h.send("/stop".into()));
         assert_eq!(calls(&rt, from).iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["session.interrupt"]);
+        assert_eq!(last_command(&rt), ("Stopped the reply".into(), false, true));
     }
 
     #[test]
@@ -671,12 +778,11 @@ mod tests {
         let mut rt = desktop(exchanges);
         rt.update(|s, _| s.h.send("/mcp".into()));
         let id = rt.state.h.last_id();
-        rt.update(|s, _| s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": id, "error": {"code": 4000, "message": "unsupported_command"}}))));
+        refuse(&mut rt, id, json!({"code": 4000, "message": "unsupported_command"}));
         assert_eq!(last_command(&rt), ("/mcp isn't available in this app".into(), true, true));
         rt.update(|s, _| s.h.send("/worktree".into()));
         let id = rt.state.h.last_id();
-        rt.update(|s, _| s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": id, "error": {"code": 4000, "message": "unsupported_command",
-            "data": {"detail": "Start in a fresh worktree with `hermes -w`."}}}))));
+        refuse(&mut rt, id, json!({"code": 4000, "message": "unsupported_command", "data": {"detail": "Start in a fresh worktree with `hermes -w`."}}));
         assert_eq!(last_command(&rt).0, "/worktree isn't available in this app. Start in a fresh worktree with `hermes -w`.");
     }
 
