@@ -3,11 +3,14 @@ itself with this Hermes (``dashboard/plugin_api.py``); a push is encrypted for t
 through the Talaria relay to Firebase Cloud Messaging (``devices.py``). Nothing to configure here:
 
 - the ``talaria`` platform: cron results (``deliver: talaria``) and send_message, to every phone;
-- hooks: a finished reply in a Talaria chat (``post_llm_call`` on TALARIA_PUSH_PLATFORMS), and an
-  approval or question waiting for the user (``on_session_prompt``).
+- hooks: a finished reply in a Talaria chat (``post_llm_call``), and an approval or question
+  waiting for the user (``on_session_prompt``). A reply counts when its session's launch label
+  (``ctx.session_source()`` on Hermes 1.0) is in TALARIA_PUSH_PLATFORMS; on older Hermes, where
+  the label is unavailable, the hook's platform is matched instead.
 
 Optional env (``~/.hermes/.env``): TALARIA_RELAY_URL (a relay of your own), TALARIA_PUSH_PLATFORMS
-(whose turns notify, default ``tui``: the sessions Talaria creates).
+(whose launch labels notify, default ``tui``: the label Talaria creates its chats with; Hermes 1.0
+reports those turns to the hook as platform ``local``).
 """
 
 import asyncio
@@ -36,6 +39,10 @@ from gateway.platforms._shared import send_error
 from gateway.platforms.send_targets import parse_nonempty
 
 logger = logging.getLogger(__name__)
+
+# The context register() was handed, kept for post_llm_call: on Hermes 1.0 it can name the launch
+# label of the session the turn belongs to (``ctx.session_source()``). None until registration.
+_CTX: Any = None
 
 # Every registered phone: the only "chat" there is.
 HOME = "phones"
@@ -177,7 +184,9 @@ def _fire(data: dict[str, str]) -> None:
 
     def run() -> None:
         ok, detail = scope.run(lambda: asyncio.run(send_data(data)))
-        if not ok:
+        if ok:
+            logger.info("[talaria] pushed %s %s", data.get("kind", ""), detail)
+        else:
             logger.warning("[talaria] push failed: %s", detail)
 
     threading.Thread(target=run, name="talaria-push", daemon=True).start()
@@ -188,11 +197,33 @@ def _first_line(text: Any, limit: int = 80) -> str:
     return line if len(line) <= limit else line[:limit].rstrip() + "…"
 
 
+def _launch_label() -> Optional[str]:
+    """The calling session's launch label when Hermes can name it (1.0), else None.
+
+    Older Hermes has no ``ctx.session_source``; a failed read is also just "unavailable", so the
+    platform fallback still works and a hook never raises over a label.
+    """
+    try:
+        source = getattr(_CTX, "session_source", None)
+        if not callable(source):
+            return None
+        label = source()
+    except Exception:
+        logger.debug("[talaria] could not read the calling session's launch label", exc_info=True)
+        return None
+    return label.strip().lower() if isinstance(label, str) and label.strip() else None
+
+
+def _notification_source(platform: Any) -> str:
+    """What TALARIA_PUSH_PLATFORMS matches: the launch label if known, else the hook's platform."""
+    return (_launch_label() or str(platform or "").strip().lower())
+
+
 def _on_turn(session_id=None, user_message=None, assistant_response=None, platform=None, **_):
     """``post_llm_call``: a turn in one of Talaria's chats finished; push its reply."""
     allowed = {p.strip().lower() for p in
                (_get_scoped_secret("TALARIA_PUSH_PLATFORMS", "") or DEFAULT_PUSH_PLATFORMS).split(",") if p.strip()}
-    if str(platform or "").lower() not in allowed or not session_id:
+    if not session_id or _notification_source(platform) not in allowed:
         return
     reply = assistant_response if isinstance(assistant_response, str) else str(assistant_response or "")
     if not reply.strip():
@@ -215,6 +246,8 @@ def _on_prompt(session_id=None, kind=None, prompt_id=None, params=None, **_):
 
 
 def register(ctx) -> None:
+    global _CTX
+    _CTX = ctx
     ctx.register_hook("post_llm_call", _on_turn)
     ctx.register_hook("on_session_prompt", _on_prompt)
     ctx.register_platform(

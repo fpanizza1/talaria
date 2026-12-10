@@ -668,6 +668,19 @@ mod tests {
     }
 
     #[test]
+    fn a_new_chat_is_created_with_the_apps_launch_label() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| {
+            s.open(None);
+            s.composer = rune::TextEdit::new("Hola");
+            s.send();
+        });
+        settle(&mut rt);
+        let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").expect("a session is created");
+        assert_eq!(create["params"], json!({"source": "tui"}));
+    }
+
+    #[test]
     fn a_turn_in_a_listed_chat_queues_a_notice_even_before_it_is_opened() {
         let mut rt = desktop(connected);
         rt.update(|s, _| feed(s, json!({"jsonrpc": "2.0", "method": "event", "params": {

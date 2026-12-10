@@ -959,8 +959,10 @@ impl Hermes {
         chat.queued.push(Queued { text, files, command, from: None });
         if key == DRAFT {
             // The first message of a new chat creates the session, then is submitted to it.
+            // Name our launch label: Hermes 1.0 otherwise files an app chat as `cli`, the same
+            // as a terminal session (the plugin's reply pushes key on this label).
             if !self.pending.values().any(|p| matches!(p, Pending::Create)) && self.conn == Conn::Connected {
-                self.call("session.create", json!({}), Pending::Create);
+                self.call("session.create", json!({"source": "tui"}), Pending::Create);
             }
         } else if !chat.loading {
             self.resume(&key);

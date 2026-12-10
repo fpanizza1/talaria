@@ -135,8 +135,10 @@ Talaria is closed or the phone restarted, and nothing of Talaria runs in the bac
 persistent notification, no battery exemption). The permission is asked at first launch (Android
 13+). Hermes sends them with the plugin in `hermes-plugin/talaria`:
 
-- a finished reply in a Talaria chat (`post_llm_call` hook, sessions of `TALARIA_PUSH_PLATFORMS`,
-  default `tui`), and an approval or question waiting (`on_session_prompt`); tapping opens the chat;
+- a finished reply in a Talaria chat (`post_llm_call` hook, sessions whose launch label is in
+  `TALARIA_PUSH_PLATFORMS`, default `tui` — the label the app creates its chats with; Hermes 1.0
+  reports those turns as platform `local`), and an approval or question waiting
+  (`on_session_prompt`); tapping opens the chat;
 - scheduled tasks with `deliver: talaria`; tapping opens the run.
 
 Server setup, nothing to configure: `hermes plugins install fpanizza1/talaria-hermes-plugin --enable`

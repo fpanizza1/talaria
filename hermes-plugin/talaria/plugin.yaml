@@ -14,6 +14,6 @@ optional_env:
     prompt: "Relay URL (or empty)"
     password: false
   - name: TALARIA_PUSH_PLATFORMS
-    description: "Sessions whose finished replies push (comma-separated platforms; default: tui)"
+    description: "Sessions whose finished replies push, by launch label (comma-separated; default: tui — the label Talaria gives its chats; Hermes 1.0 reports their turns as platform local)"
     prompt: "Reply push platforms (or empty)"
     password: false
