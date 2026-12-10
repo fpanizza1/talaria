@@ -44,7 +44,9 @@ Named for Hermes' winged sandals.
   a card above the connection row offers it. On Windows, Update downloads it, checks its SHA-256,
   installs it silently and restarts (the installer for an installed copy; the portable exe replaces
   itself). On Android the APK goes to the system installer, which asks to confirm (the first time,
-  also to allow installs from Talaria). Elsewhere it opens the release page
+  also to allow installs from Talaria). On Linux x64 the pacman package updates through `pacman`
+  after the desktop asks for your password, and the portable binary replaces itself. Elsewhere it
+  opens the release page
 
 ## Run
 

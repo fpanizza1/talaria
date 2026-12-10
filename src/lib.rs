@@ -919,6 +919,7 @@ fn update_card(s: &State, k: &Kit) -> Option<El> {
     let (title, detail, error) = match &s.update {
         Update::Downloading(_, p) => (format!("Downloading {}…", r.version), format!("{p}%"), false),
         Update::Installing(_) if cfg!(target_os = "android") => ("Installing…".to_owned(), "Confirm in the installer".to_owned(), false),
+        Update::Installing(_) if update::asks_password() => ("Installing…".to_owned(), "Confirm with your password".to_owned(), false),
         Update::Installing(_) => ("Installing…".to_owned(), "Talaria restarts by itself".to_owned(), false),
         Update::Failed(_, e) => ("Update failed".to_owned(), e.clone(), true),
         _ => ("Update available".to_owned(), format!("Talaria {} · you have {}", r.version, update::CURRENT), false),

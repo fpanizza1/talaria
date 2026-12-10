@@ -6,6 +6,9 @@
 //! - Windows, the portable exe: the new exe replaces this one (a running exe can be renamed, not
 //!   overwritten) and starts; the old one is deleted at the next start ([`cleanup`]).
 //! - Android: the APK goes to the system installer (`TalariaUpdate.kt`), which asks to confirm.
+//! - Linux x64, the pacman package: the release's `.pkg.tar.zst` goes to `pacman -U` through
+//!   `pkexec` (the desktop asks for the password), then the app starts again.
+//! - Linux x64, the portable binary: the new one takes its name and starts.
 //! - Elsewhere: no asset to install, so the release page opens.
 //!
 //! Downloads are checked against the SHA-256 digest GitHub publishes for each asset.
@@ -142,20 +145,47 @@ fn wanted(name: &str) -> bool {
         name.ends_with(".apk") && name.contains(abi)
     } else if cfg!(all(windows, target_arch = "x86_64")) {
         name.ends_with(".exe") && name.contains("windows-x64") && name.ends_with("-setup.exe") == installed()
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        name.contains("linux-x64") && name.ends_with(".pkg.tar.zst") == installed()
     } else {
         false
     }
 }
 
-/// Windows: whether this exe was installed by the installer (its uninstaller sits next to it).
+/// Whether this exe was installed, not run as the portable one. Windows: by the installer (its
+/// uninstaller sits next to it). Linux: by the pacman package, which puts it in `/usr/bin`.
 fn installed() -> bool {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("unins000.exe").is_file())).unwrap_or(false)
+    if cfg!(target_os = "linux") {
+        return exe().is_some_and(|p| p == Path::new("/usr/bin/talaria"));
+    }
+    exe().and_then(|p| p.parent().map(|d| d.join("unins000.exe").is_file())).unwrap_or(false)
+}
+
+/// This program's file, as it was at start ([`cleanup`] asks first): once an update replaces it,
+/// Linux reports the running one as `… (deleted)`.
+fn exe() -> Option<PathBuf> {
+    static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().ok()).clone()
+}
+
+/// Whether installing asks for the password (the pacman package).
+pub fn asks_password() -> bool {
+    cfg!(target_os = "linux") && installed()
 }
 
 /// Where downloads go.
 fn download_dir() -> PathBuf {
     #[cfg(target_os = "android")]
     return PathBuf::from(format!("/data/data/{}/cache/update", crate::config::ANDROID_PACKAGE));
+    // Not /tmp, which every user can write to: pacman installs this file as root.
+    #[cfg(target_os = "linux")]
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    {
+        return cache.join("talaria").join("update");
+    }
     #[cfg(not(target_os = "android"))]
     std::env::temp_dir().join("talaria-update")
 }
@@ -176,6 +206,9 @@ fn sha256_of(path: &Path) -> Option<String> {
 
 /// Downloads `asset` (unless an earlier download of it is already there), reporting percent done.
 pub fn download(asset: &Asset, mut progress: impl FnMut(u8)) -> Result<PathBuf, String> {
+    if asks_password() && asset.sha256.is_none() {
+        return Err("The release has no checksum to check it against".to_owned());
+    }
     let dir = download_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("Can't save the update: {e}"))?;
     let path = dir.join(&asset.name);
@@ -219,8 +252,8 @@ pub fn download(asset: &Asset, mut progress: impl FnMut(u8)) -> Result<PathBuf, 
     Ok(path)
 }
 
-/// Starts installing the downloaded `path`. On Windows this ends the app once the new version is
-/// on its way; on Android the system installer takes over (and replaces the running app).
+/// Starts installing the downloaded `path`. On Windows and Linux this ends the app once the new
+/// version is on its way; on Android the system installer takes over (and replaces the running app).
 pub fn install(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
@@ -252,17 +285,61 @@ pub fn install(path: &Path) -> Result<(), String> {
         }
         std::process::exit(0);
     }
-    #[cfg(not(any(windows, target_os = "android")))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = exe().ok_or("Can't find Talaria's own file")?;
+        if installed() {
+            let out = std::process::Command::new("/usr/bin/pkexec")
+                .args(["/usr/bin/pacman", "-U", "--noconfirm", "--"])
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("Can't ask for the password (pkexec): {e}"))?;
+            if !out.status.success() {
+                return Err(pacman_error(out.status.code(), &String::from_utf8_lossy(&out.stderr)));
+            }
+        } else {
+            let failed = |e: std::io::Error| format!("Can't replace Talaria here: {e}");
+            // Staged next to it, so the rename swaps it in one step; the running one keeps its file.
+            let staged = exe.with_file_name(".talaria.new");
+            let swapped = std::fs::copy(path, &staged)
+                .and_then(|_| std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)))
+                .and_then(|_| std::fs::rename(&staged, &exe));
+            if let Err(e) = swapped {
+                let _ = std::fs::remove_file(&staged);
+                return Err(failed(e));
+            }
+        }
+        std::process::Command::new(&exe).spawn().map_err(|e| format!("Updated, but can't restart: {e}"))?;
+        std::process::exit(0);
+    }
+    #[cfg(not(any(windows, target_os = "android", target_os = "linux")))]
     {
         let _ = path;
         Err("Updates install by hand here".to_owned())
     }
 }
 
+/// What to say when `pkexec pacman -U` fails: pkexec exits 126 when the password prompt is closed
+/// and 127 when it can't ask or the password is wrong; otherwise pacman's own last words.
+#[cfg(any(target_os = "linux", test))]
+fn pacman_error(code: Option<i32>, stderr: &str) -> String {
+    match code {
+        Some(126) => "The password prompt was closed".to_owned(),
+        Some(127) => "Not authorized to install the update".to_owned(),
+        _ => match stderr.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+            Some(l) => format!("pacman: {}", l.strip_prefix("error: ").unwrap_or(l)),
+            None => "pacman couldn't install the update".to_owned(),
+        },
+    }
+}
+
 /// At start: removes what an earlier update left (the replaced portable exe, old downloads).
 pub fn cleanup() {
+    let exe = exe();
     if cfg!(windows) {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = exe {
             let _ = std::fs::remove_file(exe.with_extension("exe.old"));
         }
     }
@@ -279,6 +356,27 @@ mod tests {
         assert!(parse("1.0.0") > parse("0.99.99"));
         assert_eq!(parse("0.4.1"), Some(vec![0, 4, 1]));
         assert_eq!(parse("0.4.1-rc1"), None);
+    }
+
+    #[test]
+    fn pacman_failures_read_plainly() {
+        assert_eq!(pacman_error(Some(126), "Error executing command as another user"), "The password prompt was closed");
+        assert_eq!(
+            pacman_error(Some(1), "error: failed to prepare transaction\n:: installing glibc breaks x\n"),
+            "pacman: :: installing glibc breaks x"
+        );
+        assert_eq!(pacman_error(Some(1), "error: no space\n\n"), "pacman: no space");
+        assert_eq!(pacman_error(None, ""), "pacman couldn't install the update");
+    }
+
+    /// Replaces this test program with the live release and starts it: run a copy of it by hand.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "network; replaces its own file"]
+    fn installs_a_release_over_itself() {
+        let asset = newer_than("0.0.0").unwrap().expect("a release").asset.expect("an asset for this build");
+        let path = download(&asset, |_| {}).unwrap();
+        panic!("{:?}", install(&path));
     }
 
     /// Against the live repo: finds a release newer than 0.0.0 and downloads it, digest checked.
