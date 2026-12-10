@@ -1470,6 +1470,15 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         .width(None)
         .on_edit(|s: &mut State| &mut s.composer)
         .on_change(|s: &mut State, _| s.composer_changed())
+        // Enter sends and Shift+Enter breaks the line; a phone keyboard has no Shift+Enter, so
+        // there Enter breaks the line and the button sends.
+        .return_inserts_newline(cfg!(target_os = "android"))
+        .on_submit(|s: &mut State, _| {
+            // As with the button: offline, the draft stays.
+            if s.h.conn == Conn::Connected {
+                s.send();
+            }
+        })
         // While slash completions show: arrows pick, Tab or Enter put one in (Enter sends once
         // the text is a whole command), Escape closes them.
         .on_key_preview(|s: &mut State, ev: &KeyEvent, _| {

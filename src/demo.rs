@@ -520,6 +520,40 @@ mod tests {
         settle(rt);
     }
 
+    /// Enter in the composer sends, Shift+Enter breaks the line, and offline the draft stays.
+    #[test]
+    fn enter_sends_and_shift_enter_breaks_the_line() {
+        let enter = |rt: &mut Runtime<State>, shift: bool| {
+            let mut ev = rune::KeyEvent::from(rune::Key::Enter);
+            ev.mods.shift = shift;
+            rt.key(ev);
+            settle(rt);
+        };
+        // A live chat, so the message goes straight out.
+        let mut rt = desktop(attach);
+        rt.state.attachments.clear();
+        rt.update(|s, _| s.set_composer("Hola".into()));
+        rt.state.composer.focused = true;
+        rt.invalidate();
+        settle(&mut rt);
+        let from = rt.state.h.sent.len();
+
+        enter(&mut rt, true);
+        assert_eq!(rt.state.composer.text, "Hola\n");
+        assert_eq!(rt.state.h.sent.len(), from, "Shift+Enter doesn't send");
+
+        let conn = std::mem::replace(&mut rt.state.h.conn, crate::hermes::Conn::Idle);
+        enter(&mut rt, false);
+        assert_eq!(rt.state.composer.text, "Hola\n", "offline, the draft stays");
+        rt.state.h.conn = conn;
+
+        enter(&mut rt, false);
+        assert_eq!(rt.state.composer.text, "");
+        let sent = calls(&rt, from);
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].1.as_str(), &sent[0].2["text"]), ("prompt.submit", &json!("Hola")));
+    }
+
     #[test]
     fn attachments_go_up_before_the_message() {
         let mut rt = desktop(attach);
