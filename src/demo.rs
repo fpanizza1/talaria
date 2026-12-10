@@ -835,6 +835,76 @@ mod tests {
         }
     }
 
+    fn methods(rt: &Runtime<State>, from: usize) -> Vec<String> { calls(rt, from).into_iter().map(|c| c.1).collect() }
+
+    /// A message sent while a rewind is on the wire goes after it, or the rewind would drop it.
+    #[test]
+    fn a_message_waits_for_the_rewind() {
+        let mut rt = desktop(exchanges);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| {
+            s.h.rewind("s1", 0);
+            s.h.send("instead".into());
+        });
+        assert_eq!(methods(&rt, from), ["session.undo"]);
+        let id = calls(&rt, from)[0].0;
+        answer(&mut rt, id, json!({"removed": 2}));
+        assert_eq!(methods(&rt, from), ["session.undo", "session.undo"]);
+        let id = calls(&rt, from)[1].0;
+        answer(&mut rt, id, json!({"removed": 2}));
+        let last = calls(&rt, from).pop().unwrap();
+        assert_eq!((last.1.as_str(), &last.2["text"]), ("prompt.submit", &json!("instead")));
+
+        // Hermes 1.0: an edit reads the chat, rewinds it, then sends; the next message follows.
+        let mut rt = desktop(exchanges_1_0);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| {
+            s.h.edit("s1", 0, "one, again");
+            s.h.send("and two".into());
+        });
+        assert_eq!(methods(&rt, from), ["session.resume"]);
+        let id = calls(&rt, from)[0].0;
+        answer(&mut rt, id, snapshot(stored_rows()));
+        assert_eq!(methods(&rt, from), ["session.resume", "session.mutate"]);
+        let id = calls(&rt, from)[1].0;
+        answer(&mut rt, id, json!({"revision": 9}));
+        let texts: Vec<Value> = calls(&rt, from)[2..].iter().map(|c| c.2["text"].clone()).collect();
+        assert_eq!(texts, [json!("one, again"), json!("and two")]);
+    }
+
+    /// Reconnecting reloads the chat: a message the backend never got goes back in the composer
+    /// and is named in the chat; one it did get isn't.
+    #[test]
+    fn a_message_the_connection_dropped_under_is_kept() {
+        for arrived in [false, true] {
+            let mut rt = desktop(exchanges);
+            rt.update(|s, _| {
+                s.h.send("precious".into());
+                s.on_inbound(Inbound::Disconnected { reason: "gone".into(), retry_in: Some(std::time::Duration::ZERO) });
+                s.on_inbound(Inbound::Connected);
+            });
+            let resume = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.resume").unwrap()["id"].as_u64().unwrap();
+            let mut rows = stored_rows().as_array().unwrap().clone();
+            if arrived {
+                rows.push(json!({"role": "user", "text": "precious"}));
+            }
+            answer(&mut rt, resume, json!({"session_id": "rt-2", "messages": rows}));
+            assert_eq!(rt.state.composer.text, if arrived { "" } else { "precious" });
+            let named = rt.state.h.chats["s1"].items.iter().any(|i| matches!(i, crate::hermes::Item::Error(e) if e.ends_with("precious")));
+            assert_eq!(named, !arrived);
+        }
+    }
+
+    #[test]
+    fn a_dropped_connection_unlocks_the_task_form() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| {
+            s.h.cron_add("t", "daily", "p", "");
+            s.on_inbound(Inbound::Disconnected { reason: "gone".into(), retry_in: Some(std::time::Duration::ZERO) });
+        });
+        assert!(!rt.state.h.cron.adding && rt.state.h.cron.add_error.is_some());
+    }
+
     #[test]
     fn a_refused_edit_gives_the_text_back() {
         let mut rt = desktop(exchanges_1_0);

@@ -157,11 +157,33 @@ fn is_image(d: &[u8]) -> bool {
 /// A message whose attachments are on their way up; it is submitted once they all are.
 struct Outgoing {
     text: String,
+    typed: String,
     /// Attachments still on the wire.
     left: usize,
     /// The `@file:` references of the files staged so far.
     refs: Vec<String>,
     error: Option<String>,
+}
+
+/// A message (or slash command) waiting its turn to go out.
+struct Queued {
+    text: String,
+    files: Vec<Attachment>,
+    command: bool,
+    /// The command this message came from (a skill's prompt): its line already shows in the chat.
+    from: Option<String>,
+}
+
+/// A message the connection dropped under, before the backend confirmed it.
+struct Lost {
+    /// What was submitted, and what the user typed for it.
+    text: String,
+    typed: String,
+    /// How many earlier messages of the chat read the same: one more in the stored transcript
+    /// means this one arrived.
+    before: usize,
+    /// Already handed back for the composer.
+    returned: bool,
 }
 
 /// One step of the agent's task list (its todo tool).
@@ -203,14 +225,15 @@ pub struct Chat {
     /// "Thinking…", a status line from the agent, or none.
     pub activity: Option<String>,
     pub unread: bool,
-    /// Text typed before the session was live, sent once it is.
-    queued: Vec<String>,
+    /// What was sent while it couldn't go out yet (the session isn't live, a rewind or an upload
+    /// is on the wire, a new chat's model is being switched): goes in order once it can.
+    queued: Vec<Queued>,
+    /// Unconfirmed messages of a dropped connection, checked against the next resume's transcript.
+    lost: Vec<Lost>,
     /// The model this chat runs on, `(provider, model)`, as the backend last reported it.
     pub model: Option<(String, String)>,
     /// A rewind (`session.undo`, once per removed turn) is on the wire.
     pub rewinding: bool,
-    /// Attachments for the first queued message, sent once the session is live.
-    queued_files: Vec<Attachment>,
     /// A message waiting for its attachments to reach the backend.
     outgoing: Option<Outgoing>,
     /// The agent's task list, newest snapshot (`todo.updated`), and its revision.
@@ -354,6 +377,43 @@ impl Chat {
         }
     }
 
+    /// Puts the queued messages at the end of a transcript that was just replaced.
+    fn show_queued(&mut self) {
+        for q in &self.queued {
+            self.items.push(match (&q.from, q.command) {
+                (Some(from), _) => Item::Command { text: from.clone(), output: String::new(), error: false, done: true, turn: true },
+                (None, true) => Item::Command { text: q.text.clone(), output: String::new(), error: false, done: false, turn: false },
+                (None, false) => Item::User { text: q.text.clone(), row_id: None, files: q.files.iter().map(|f| f.name.clone()).collect() },
+            });
+        }
+    }
+
+    /// Keeps messages the connection dropped under (oldest first), while the chat still shows them.
+    fn lose(&mut self, messages: Vec<(String, String)>) {
+        for (i, (text, typed)) in messages.iter().enumerate() {
+            let shown = self.items.iter().filter(|x| matches!(x, Item::User { text: t, .. } if t == text || t == typed)).count();
+            // This one, and those sent after it.
+            let later = messages[i..].iter().filter(|m| m.1 == *typed).count() + self.queued.iter().filter(|q| q.text == *typed).count();
+            self.lost.push(Lost { text: text.clone(), typed: typed.clone(), before: shown.saturating_sub(later), returned: false });
+        }
+    }
+
+    /// Names the lost messages the (just loaded) transcript doesn't have, on every load until it
+    /// does. The ones not handed back yet, as typed.
+    fn show_lost(&mut self) -> Vec<String> {
+        let items = &mut self.items;
+        self.lost.retain(|l| items.iter().filter(|x| matches!(x, Item::User { text: t, .. } if *t == l.text || *t == l.typed)).count() <= l.before);
+        let mut back = Vec::new();
+        for l in self.lost.iter_mut() {
+            let typed = if l.typed.is_empty() { "(attachments)" } else { &l.typed };
+            items.push(Item::Error(format!("The connection dropped before Hermes got this message: {typed}")));
+            if !std::mem::replace(&mut l.returned, true) && !l.typed.is_empty() {
+                back.push(l.typed.clone());
+            }
+        }
+        back
+    }
+
     fn seal_assistant(&mut self) {
         if let Some(Item::Assistant { streaming, .. }) = self.items.last_mut() {
             *streaming = false;
@@ -415,7 +475,8 @@ enum Pending {
     List,
     Resume(String),
     Create,
-    Submit(String),
+    /// A `prompt.submit`: its text, and what the user typed for it.
+    Submit { chat: String, text: String, typed: String },
     /// The Stop of a chat's turn.
     Stop,
     /// A lightweight resume (no history) so a chat that isn't open can be renamed.
@@ -600,6 +661,8 @@ pub struct Market {
     pub query: String,
     pub results: Vec<HubSkill>,
     pub searching: bool,
+    /// The query last asked for: older answers are dropped.
+    want: String,
     pub search_error: Option<String>,
     /// Sources that didn't answer the search in time.
     pub timed_out: Vec<String>,
@@ -658,6 +721,8 @@ pub struct Hermes {
     pub search_query: String,
     pub search_hits: Vec<SearchHit>,
     pub searching: bool,
+    /// The query last asked for: older answers are dropped.
+    search_want: String,
     pub cron: Cron,
     pub skills: Skills,
     pub market: Market,
@@ -750,6 +815,7 @@ impl Hermes {
             search_query: String::new(),
             search_hits: Vec::new(),
             searching: false,
+            search_want: String::new(),
             cron: Cron::default(),
             skills: Skills::default(),
             market: Market::default(),
@@ -858,10 +924,6 @@ impl Hermes {
         let chat = self.chats.entry(key.clone()).or_default();
         if command {
             chat.items.push(Item::Command { text: text.clone(), output: String::new(), error: false, done: false, turn: false });
-            if let Some(rt) = chat.runtime_id.clone() {
-                self.run_command(&key, &rt, text);
-                return;
-            }
         } else {
             chat.items.push(Item::User { text: text.clone(), row_id: None, files: files.iter().map(|f| f.name.clone()).collect() });
             chat.running = true;
@@ -870,12 +932,19 @@ impl Hermes {
             chat.subagents.retain(Subagent::running);
         }
         if let Some(rt) = chat.runtime_id.clone() {
-            self.submit(&key, &rt, text, files);
-            self.bump(&key);
+            // `/stop` doesn't wait behind what it may be there to stop.
+            if command && text.trim_start_matches('/').eq_ignore_ascii_case("stop") {
+                return self.run_command(&key, &rt, text);
+            }
+            let first = chat.queued.is_empty();
+            chat.queued.push(Queued { text, files, command, from: None });
+            // Behind others, it goes when they do.
+            if first {
+                self.flush_queued(&key);
+            }
             return;
         }
-        chat.queued.push(text);
-        chat.queued_files = files;
+        chat.queued.push(Queued { text, files, command, from: None });
         if key == DRAFT {
             // The first message of a new chat creates the session, then is submitted to it.
             if !self.pending.values().any(|p| matches!(p, Pending::Create)) && self.conn == Conn::Connected {
@@ -891,13 +960,13 @@ impl Hermes {
     /// whose `@file:` references go at the end of the text).
     fn submit(&mut self, key: &str, rt: &str, text: String, files: Vec<Attachment>) {
         if files.is_empty() {
-            self.call("prompt.submit", json!({"session_id": rt, "text": text}), Pending::Submit(key.to_owned()));
+            self.submit_text(key, rt, text.clone(), text);
             return;
         }
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD;
         if let Some(chat) = self.chats.get_mut(key) {
-            chat.outgoing = Some(Outgoing { text, left: files.len(), refs: Vec::new(), error: None });
+            chat.outgoing = Some(Outgoing { typed: text.clone(), text, left: files.len(), refs: Vec::new(), error: None });
         }
         for f in files {
             let data = b64.encode(f.data.as_slice());
@@ -908,6 +977,20 @@ impl Hermes {
                 self.call("file.attach", json!({"session_id": rt, "data_url": url, "name": f.name}), Pending::Attach(key.to_owned()));
             }
         }
+    }
+
+    fn submit_text(&mut self, key: &str, rt: &str, text: String, typed: String) {
+        self.call("prompt.submit", json!({"session_id": rt, "text": text}), Pending::Submit { chat: key.to_owned(), text, typed });
+    }
+
+    /// Whether a message to this live chat has to wait: a rewind would drop it, or it would take
+    /// the files being uploaded for the one before it.
+    fn held(&self, key: &str) -> bool {
+        self.chats.get(key).is_some_and(|c| c.outgoing.is_some())
+            || self.pending.values().any(|p| match p {
+                Pending::Undo { chat, .. } | Pending::Rewind { chat, .. } | Pending::CutRows { chat, cut: Cut::Rewind(_), .. } => chat == key,
+                _ => false,
+            })
     }
 
     /// One attachment of a chat's outgoing message got its answer: the `@file:` reference of a
@@ -928,7 +1011,7 @@ impl Hermes {
             chat.items.push(Item::Error(format!("Couldn't attach a file: {e}")));
             chat.running = false;
             chat.activity = None;
-            return;
+            return self.flush_queued(key);
         }
         let Some(rt) = chat.runtime_id.clone() else { return };
         let mut text = out.text;
@@ -942,7 +1025,8 @@ impl Hermes {
             text = "(image attached)".into();
         }
         chat.activity = Some("Sending…".into());
-        self.call("prompt.submit", json!({"session_id": rt, "text": text}), Pending::Submit(key.to_owned()));
+        self.submit_text(key, &rt, text, out.typed);
+        self.flush_queued(key);
     }
 
     /// Stops a delegated worker of a chat's turn.
@@ -1054,14 +1138,19 @@ impl Hermes {
                 let message = str_of(&r, "message");
                 self.command_done(&chat, &command, str_of(&r, "notice"), false);
                 let Some(c) = self.chats.get_mut(&chat) else { return };
-                let Some(rt) = c.runtime_id.clone().filter(|_| !message.trim().is_empty()) else { return };
+                if c.runtime_id.is_none() || message.trim().is_empty() {
+                    return;
+                }
                 c.running = true;
                 c.activity = Some("Sending…".into());
                 if let Some(Item::Command { turn, .. }) = c.items.iter_mut().rev().find(|i| matches!(i, Item::Command { text, .. } if *text == command)) {
                     *turn = true;
                 }
-                self.call("prompt.submit", json!({"session_id": rt, "text": message}), Pending::Submit(chat.clone()));
-                self.bump(&chat);
+                let first = c.queued.is_empty();
+                c.queued.push(Queued { text: message, files: Vec::new(), command: false, from: Some(command) });
+                if first {
+                    self.flush_queued(&chat);
+                }
             }
             "prefill" => {
                 self.command_done(&chat, &command, str_of(&r, "notice"), false);
@@ -1368,6 +1457,7 @@ impl Hermes {
         if q.chars().count() < 2 || self.conn != Conn::Connected {
             self.search_hits.clear();
             self.search_query.clear();
+            self.search_want.clear();
             self.searching = false;
             return;
         }
@@ -1375,6 +1465,7 @@ impl Hermes {
         url.query_pairs_mut().append_pair("q", &q).append_pair("limit", "30");
         let path = format!("{}?{}", url.path(), url.query().unwrap_or(""));
         self.searching = true;
+        self.search_want = q.clone();
         self.http("GET", path, None, Pending::Search(q), Some(std::time::Duration::from_millis(250)));
     }
 
@@ -1513,6 +1604,7 @@ impl Hermes {
         let q = query.trim().to_owned();
         if q.chars().count() < 2 || self.conn != Conn::Connected {
             self.market.query.clear();
+            self.market.want.clear();
             self.market.results.clear();
             self.market.searching = false;
             self.market.search_error = None;
@@ -1523,6 +1615,7 @@ impl Hermes {
         url.query_pairs_mut().append_pair("q", &q).append_pair("limit", "40");
         let path = format!("{}?{}", url.path(), url.query().unwrap_or(""));
         self.market.searching = true;
+        self.market.want = q.clone();
         self.http("GET", path, None, Pending::MarketSearch(q), Some(std::time::Duration::from_millis(500)));
     }
 
@@ -1570,7 +1663,7 @@ impl Hermes {
         self.market_refresh();
         self.skills.loading = false;
         self.skills_refresh();
-        let q = self.market.query.clone();
+        let q = self.market.want.clone();
         if !q.is_empty() {
             self.market_search(&q);
         }
@@ -1686,6 +1779,26 @@ impl Hermes {
         }
     }
 
+    /// When a newer pick for the chat is on the wire, it takes over from one that didn't happen:
+    /// what a refusal goes back to, and the queued message waiting for it. Whether there is one.
+    fn newer_pick(&mut self, key: &str, was: &Option<(String, String)>, waiting: bool) -> bool {
+        let next = self.pending.iter_mut().filter(|(_, p)| matches!(p, Pending::ModelSet { chat, .. } if chat == key)).min_by_key(|(id, _)| **id);
+        let Some((_, Pending::ModelSet { before, flush, .. })) = next else { return false };
+        *before = was.clone();
+        *flush |= waiting;
+        true
+    }
+
+    /// A refused pick: the chat shows the model it had, unless a newer pick is on the wire.
+    /// Whether that one took over.
+    fn hand_over_pick(&mut self, chat: &str, before: &Option<(String, String)>, waiting: bool) -> bool {
+        let newer = self.newer_pick(chat, before, waiting);
+        if let Some(c) = self.chats.get_mut(chat).filter(|_| !newer) {
+            c.model = before.clone();
+        }
+        newer
+    }
+
     /// The last message's time for every chat (REST only: the socket's `session.list` lacks it),
     /// 100 per page, up to the 300 the socket lists.
     fn load_activity(&mut self, offset: usize) {
@@ -1707,7 +1820,7 @@ impl Hermes {
             }
             Inbound::Connected => {
                 self.conn = Conn::Connected;
-                self.pending.clear();
+                let creating = self.keep_unconfirmed();
                 self.canonical = false;
                 self.conn_nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
                 self.list_inflight = false;
@@ -1735,7 +1848,20 @@ impl Hermes {
                 self.load_activity(0);
                 self.models.loading = false;
                 self.load_models();
-                if let Some(id) = self.selected.clone() {
+                if creating {
+                    // The new chat's first message still waits for it.
+                    if let Some(chat) = self.chats.get_mut(DRAFT).filter(|c| !c.queued.is_empty()) {
+                        chat.items.clear();
+                        chat.show_queued();
+                        chat.running = chat.queued.iter().any(|q| !q.command);
+                        chat.activity = chat.running.then(|| "Sending…".into());
+                        self.call("session.create", json!({}), Pending::Create);
+                    }
+                }
+                // The open chat, and any other with something left to send.
+                let mut resume: Vec<String> = self.chats.iter().filter(|(id, c)| *id != DRAFT && !c.queued.is_empty()).map(|(id, _)| id.clone()).collect();
+                resume.extend(self.selected.clone().filter(|id| !resume.contains(id)));
+                for id in resume {
                     self.resume(&id);
                 }
                 if self.cron.loaded {
@@ -1753,12 +1879,16 @@ impl Hermes {
                     Some(_) => Conn::Connecting { attempt: 0, last_error: Some(reason) },
                     None => Conn::Failed(reason),
                 };
+                if std::mem::take(&mut self.cron.adding) {
+                    self.cron.add_error = Some("The connection dropped before Hermes answered: check the list before creating it again".into());
+                }
                 for chat in self.chats.values_mut() {
                     chat.running = false;
                     chat.activity = None;
                     chat.seal_assistant();
                     // Its uploads were cut off: say so rather than leave the message hanging.
-                    if chat.outgoing.take().is_some() {
+                    if let Some(out) = chat.outgoing.take() {
+                        chat.lose(vec![(out.text, out.typed)]);
                         chat.items.push(Item::Error("The connection dropped before the attachments were sent".into()));
                     }
                     for s in chat.subagents.iter_mut().filter(|s| s.running()) {
@@ -1784,6 +1914,34 @@ impl Hermes {
             }
         }
         true
+    }
+
+    /// Forgets the old connection's requests, keeping the messages among them for their chats'
+    /// next resume. Whether a new chat was being created.
+    fn keep_unconfirmed(&mut self) -> bool {
+        let mut old: Vec<(u64, Pending)> = self.pending.drain().collect();
+        old.sort_by_key(|(id, _)| *id);
+        let mut creating = false;
+        let mut lost: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (_, p) in old {
+            let (chat, text, typed) = match p {
+                Pending::Create => {
+                    creating = true;
+                    continue;
+                }
+                Pending::Submit { chat, text, typed } => (chat, text, typed),
+                Pending::Edit { chat, params } => (chat, str_of(&params, "text"), str_of(&params, "text")),
+                Pending::Rewind { chat, text: Some(t) } | Pending::CutRows { chat, cut: Cut::Rewind(Some(t)), .. } => (chat, t.clone(), t),
+                _ => continue,
+            };
+            lost.entry(chat).or_default().push((text, typed));
+        }
+        for (chat, messages) in lost {
+            if let Some(c) = self.chats.get_mut(&chat) {
+                c.lose(messages);
+            }
+        }
+        creating
     }
 
     fn on_frame(&mut self, v: Value) {
@@ -1865,6 +2023,13 @@ impl Hermes {
                 if let Some(u) = r.get("info").and_then(|i| i.get("usage")).or_else(|| r.get("usage")) {
                     chat.set_usage(u);
                 }
+                // What the user sent as the connection dropped and the backend never got: said so
+                // in the chat, and back in the composer.
+                let missing = chat.show_lost().join("\n\n");
+                chat.show_queued();
+                if !missing.is_empty() && self.selected.as_deref() == Some(id.as_str()) {
+                    self.unsent = Some(missing);
+                }
                 if !rt.is_empty() {
                     chat.runtime_id = Some(rt.clone());
                     self.runtime.insert(rt, id.clone());
@@ -1882,7 +2047,7 @@ impl Hermes {
                 chat.model = model_of(r.get("info"));
                 let pick = self.draft_model.take().filter(|p| chat.model.as_ref() != Some(p));
                 self.runtime.insert(rt, stored.clone());
-                let first = chat.queued.first().cloned().unwrap_or_default();
+                let first = chat.queued.first().map(|q| q.text.clone()).unwrap_or_default();
                 self.chats.insert(stored.clone(), chat);
                 self.sessions.retain(|s| s.id != stored);
                 self.sessions.insert(0, SessionRow { id: stored.clone(), title: String::new(), preview: first, source: "gui".into(), started_at: now(), message_count: 0 });
@@ -1944,16 +2109,14 @@ impl Hermes {
                 let (prov, model) = (str_of(&r, "provider"), str_of(&r, "model"));
                 self.models.default = (!model.is_empty()).then_some((prov, model));
             }
-            Pending::ModelSet { chat, before, flush, .. } => {
+            Pending::ModelSet { chat, before, mut flush, .. } => {
                 if let (Some(rev), Some(c)) = (r.get("revision").and_then(Value::as_i64), self.chats.get_mut(&chat)) {
                     c.revision = Some(rev);
                 }
                 if r.get("confirm_required").and_then(Value::as_bool) == Some(true) {
                     // An expensive model the backend wants confirmed: not switched.
                     let why = str_of(&r, "confirm_message");
-                    if let Some(c) = self.chats.get_mut(&chat) {
-                        c.model = before;
-                    }
+                    flush &= !self.hand_over_pick(&chat, &before, flush);
                     self.toast(if why.is_empty() { "That model needs confirming in Hermes Desktop".into() } else { why }, true);
                 } else {
                     let warning = str_of(&r, "warning");
@@ -1967,6 +2130,7 @@ impl Hermes {
                     self.flush_queued(&chat);
                 }
             }
+            Pending::Search(q) if q != self.search_want => {} // a newer query is on its way
             Pending::Search(q) => {
                 self.searching = false;
                 self.search_query = q;
@@ -2065,6 +2229,7 @@ impl Hermes {
                     self.market.installed = installed_map(m);
                 }
             }
+            Pending::MarketSearch(q) if q != self.market.want => {} // a newer query is on its way
             Pending::MarketSearch(q) => {
                 self.market.searching = false;
                 self.market.search_error = None;
@@ -2122,6 +2287,7 @@ impl Hermes {
                             c.rewinding = false;
                         }
                         self.refresh_list();
+                        self.flush_queued(&chat);
                     }
                 }
             }
@@ -2166,6 +2332,7 @@ impl Hermes {
                     (Some(text), Some(rt)) => self.submit(&chat, &rt, text, Vec::new()),
                     _ => self.refresh_list(),
                 }
+                self.flush_queued(&chat);
             }
             Pending::Branch(fork) => {
                 // Hermes 1.0 names the new chat only: opening it loads the transcript.
@@ -2235,7 +2402,7 @@ impl Hermes {
                 self.slash.query = text;
             }
             Pending::Slash { chat, command, .. } => self.on_command(chat, command, r),
-            Pending::Submit(key) => {
+            Pending::Submit { chat: key, .. } => {
                 if let (Some(g), Some(chat)) = (r.get("execution_generation").and_then(Value::as_i64), self.chats.get_mut(&key)) {
                     chat.generation = Some(g);
                 }
@@ -2268,7 +2435,7 @@ impl Hermes {
             }
             Pending::Resume(id) => push(self, &id, format!("Couldn't open this chat: {msg}")),
             Pending::Create => push(self, DRAFT, format!("Couldn't start a chat: {msg}")),
-            Pending::Submit(id) => push(self, &id, msg),
+            Pending::Submit { chat, .. } => push(self, &chat, msg),
             Pending::Edit { chat, mut params } => {
                 // A backend from before confirm_deep_truncate refuses the unknown field: resend without it.
                 if msg.contains("confirm_deep_truncate") && params.as_object_mut().and_then(|p| p.remove("confirm_deep_truncate")).is_some() {
@@ -2310,20 +2477,22 @@ impl Hermes {
                 self.models.loaded = true;
                 self.models.error = Some(msg);
             }
-            Pending::ModelSet { chat, before, flush, retried } => {
+            Pending::ModelSet { chat, before, mut flush, retried } => {
                 // A stale fence: the refusal carries the session's current revision and
                 // generation, so resend once with them.
                 if !retried && self.refresh_fences(&chat) {
-                    return self.send_model(&chat, before, flush, true);
+                    if !self.newer_pick(&chat, &before, flush) {
+                        self.send_model(&chat, before, flush, true);
+                    }
+                    return;
                 }
-                if let Some(c) = self.chats.get_mut(&chat) {
-                    c.model = before;
-                }
+                flush &= !self.hand_over_pick(&chat, &before, flush);
                 self.toast(format!("Couldn't switch the model: {msg}"), true);
                 if flush {
                     self.flush_queued(&chat);
                 }
             }
+            Pending::Search(q) if q != self.search_want => {}
             Pending::Search(_) => {
                 self.searching = false;
                 self.search_hits.clear();
@@ -2358,6 +2527,7 @@ impl Hermes {
                 self.market.error = Some(if msg.starts_with("HTTP 404") { "This Hermes has no skills hub: update it to 1.0 or later".into() } else { msg });
             }
             Pending::MarketSources => {}
+            Pending::MarketSearch(q) if q != self.market.want => {} // a newer query is on its way
             Pending::MarketSearch(q) => {
                 self.market.searching = false;
                 self.market.query = q;
@@ -2390,31 +2560,28 @@ impl Hermes {
         }
     }
 
+    /// Sends what waits in a live chat, in order, until something has to be waited for again.
     fn flush_queued(&mut self, key: &str) {
-        let Some(chat) = self.chats.get_mut(key) else { return };
-        let Some(rt) = chat.runtime_id.clone() else { return };
-        let queued = std::mem::take(&mut chat.queued);
-        // The attachments go with the first message (they were picked for it).
-        let mut files = std::mem::take(&mut chat.queued_files);
         // Only sending something makes the chat recent: opening one (resume) flushes nothing.
-        let sent = !files.is_empty() || queued.iter().any(|t| !is_command(t));
-        for text in queued {
-            if files.is_empty() && is_command(&text) {
-                let chat = self.chats.get_mut(key).unwrap();
-                if !chat.items.iter().any(|i| matches!(i, Item::Command { text: t, done: false, .. } if *t == text)) {
-                    chat.items.push(Item::Command { text: text.clone(), output: String::new(), error: false, done: false, turn: false });
-                }
-                self.run_command(key, &rt, text);
+        let mut sent = false;
+        while !self.held(key) {
+            let Some(chat) = self.chats.get_mut(key) else { return };
+            let Some(rt) = chat.runtime_id.clone() else { return };
+            if chat.queued.is_empty() {
+                break;
+            }
+            let q = chat.queued.remove(0);
+            if q.command {
+                self.run_command(key, &rt, q.text);
                 continue;
             }
-            // `session.resume` replaced the transcript; keep the user's words on screen.
-            let chat = self.chats.get_mut(key).unwrap();
-            if !matches!(chat.items.last(), Some(Item::User { text: t, .. }) if *t == text) {
-                chat.items.push(Item::User { text: text.clone(), row_id: None, files: files.iter().map(|f| f.name.clone()).collect() });
-            }
             chat.running = true;
-            let files = std::mem::take(&mut files);
-            self.submit(key, &rt, text, files);
+            chat.activity.get_or_insert_with(|| if q.files.is_empty() { "Sending…".into() } else { "Uploading…".into() });
+            sent = true;
+            match q.from {
+                Some(command) => self.submit_text(key, &rt, q.text, command),
+                None => self.submit(key, &rt, q.text, q.files),
+            }
         }
         if sent {
             self.bump(key);

@@ -1,0 +1,42 @@
+# Tear models of the client (see src/main.rs). Its own workspace, so the app never depends on tear.
+#   tear test tear/Cargo.toml --runs 300
+[package]
+name = "talaria-tear"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+tear-host = { git = "https://github.com/anomalyco/tear", rev = "0ec1fd441f5b0ab795ccaf195c20804da3d31a1a" }
+# The rest is what src/hermes.rs uses, at the app's versions.
+rune = { git = "https://github.com/anomalyco/rune", rev = "770553b5b38312efa597b89e22d043adba538c0f", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "metal-backend", "native-file-dialog", "png", "svg", "wayland-csd-title", "x11"] }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.dev.package.rune]
+opt-level = 3
+
+[profile.dev.package.rune-text]
+opt-level = 3
+
+[profile.dev.package.parley_engine]
+opt-level = 3
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "770553b5b38312efa597b89e22d043adba538c0f" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "770553b5b38312efa597b89e22d043adba538c0f" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "770553b5b38312efa597b89e22d043adba538c0f" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "770553b5b38312efa597b89e22d043adba538c0f" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "770553b5b38312efa597b89e22d043adba538c0f" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "770553b5b38312efa597b89e22d043adba538c0f" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "770553b5b38312efa597b89e22d043adba538c0f" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "770553b5b38312efa597b89e22d043adba538c0f" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "770553b5b38312efa597b89e22d043adba538c0f" }

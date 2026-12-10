@@ -167,6 +167,7 @@ on Rune's first frame, Rune's own `android-hello` included; use a real device.
 | `android/` | `AndroidManifest.xml` and `build.sh`, which packages the APK |
 | `linux/` | The pacman package (`PKGBUILD`, launcher entry) and `build.sh`, which builds it |
 | `windows/` | The Inno Setup script and `build.sh`, which builds the installer |
+| `tear/` | [Tear](https://github.com/anomalyco/tear) models of `src/hermes.rs` against a fake backend: `npx -p @anomaly/tear tear test tear/Cargo.toml --runs 500` |
 | `hermes-plugin/talaria` | The Hermes plugin: push hooks, the `talaria` platform, and the app's registration API |
 | `relay/` | The push relay (Cloudflare Worker): forwards sealed pushes to FCM |
 | `src/demo.rs` | Headless scenes fed with fake backend frames |
