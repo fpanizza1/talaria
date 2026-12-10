@@ -104,6 +104,9 @@ pub enum Item {
 
 pub struct Approval {
     pub request: Value,
+    /// Hermes 1.0's session socket asks over an `approval.request` event, answered with
+    /// `approval.respond`; older sidecars ask with a server request, answered with its frame.
+    pub prompt_id: Option<String>,
     pub command: String,
     pub description: String,
     pub choices: Vec<String>,
@@ -113,6 +116,8 @@ pub struct Approval {
 
 pub struct Clarify {
     pub request: Value,
+    /// The event's prompt id (1.0), else `None` for a server request.
+    pub prompt_id: Option<String>,
     pub questions: Vec<Question>,
     pub outcome: Option<String>,
 }
@@ -1209,7 +1214,21 @@ impl Hermes {
         }
         a.outcome = Some(choice.to_owned());
         let request = a.request.clone();
-        self.respond(&request, json!({"choice": choice}));
+        let prompt_id = a.prompt_id.clone();
+        match prompt_id {
+            // 1.0's event prompt: answered by id on the session socket.
+            Some(prompt_id) => {
+                let Some(rt) = self.runtime_for(chat) else { return };
+                let generation = self.chats.get(chat).and_then(|c| c.generation).unwrap_or(0);
+                self.call(
+                    "approval.respond",
+                    json!({"session_id": rt, "execution_generation": generation,
+                        "prompt_id": prompt_id, "response": {"choice": choice}}),
+                    Pending::Ignore,
+                );
+            }
+            None => self.respond(&request, json!({"choice": choice})),
+        }
     }
 
     pub fn answer_clarify(&mut self, chat: &str, index: usize, skip: bool) {
@@ -1218,15 +1237,48 @@ impl Hermes {
             return;
         }
         let request = c.request.clone();
+        let prompt_id = c.prompt_id.clone();
         if skip {
             c.outcome = Some("skipped".into());
-            self.respond(&request, json!({"outcome": "cancelled"}));
+            match prompt_id {
+                Some(prompt_id) => {
+                    let Some(rt) = self.runtime_for(chat) else { return };
+                    let generation = self.chats.get(chat).and_then(|c| c.generation).unwrap_or(0);
+                    self.call(
+                        "clarify.respond",
+                        json!({"session_id": rt, "execution_generation": generation,
+                            "prompt_id": prompt_id, "response": {"answer": ""}}),
+                        Pending::Ignore,
+                    );
+                }
+                None => self.respond(&request, json!({"outcome": "cancelled"})),
+            }
             return;
         }
-        let answers: serde_json::Map<String, Value> =
-            c.questions.iter().map(|q| (q.qid.clone(), Value::String(q.answer.text.trim().to_owned()))).collect();
+        let first = c.questions.first().map(|q| q.answer.text.trim().to_owned()).unwrap_or_default();
         c.outcome = Some("answered".into());
-        self.respond(&request, json!({"answers": answers, "outcome": "submitted"}));
+        match prompt_id {
+            Some(prompt_id) => {
+                let Some(rt) = self.runtime_for(chat) else { return };
+                let generation = self.chats.get(chat).and_then(|c| c.generation).unwrap_or(0);
+                self.call(
+                    "clarify.respond",
+                    json!({"session_id": rt, "execution_generation": generation,
+                        "prompt_id": prompt_id, "response": {"answer": first}}),
+                    Pending::Ignore,
+                );
+            }
+            None => {
+                let answers: serde_json::Map<String, Value> =
+                    c.questions.iter().map(|q| (q.qid.clone(), Value::String(q.answer.text.trim().to_owned()))).collect();
+                self.respond(&request, json!({"answers": answers, "outcome": "submitted"}));
+            }
+        }
+    }
+
+    /// The live session id a chat's requests go to.
+    fn runtime_for(&self, chat: &str) -> Option<String> {
+        self.chats.get(chat).and_then(|c| c.runtime_id.clone())
     }
 
     // ------------------------------------------------------------ edit, rewind, fork
@@ -2612,7 +2664,12 @@ impl Hermes {
         if let Some(s) = self.runtime.get(sid) {
             return Some(s.clone());
         }
-        self.chats.contains_key(sid).then(|| sid.to_owned())
+        // A chat can finish a turn before this window ever opened it (created on the session
+        // socket, or started from another client): the listing already names its stored id.
+        if self.chats.contains_key(sid) || self.sessions.iter().any(|r| r.id == sid) {
+            return Some(sid.to_owned());
+        }
+        None
     }
 
     fn on_event(&mut self, p: &Value) {
@@ -2730,6 +2787,80 @@ impl Hermes {
                 }
             }
             k if k.starts_with("subagent.") => chat.on_subagent(k, &payload),
+            // Hermes 1.0 asks a local viewer over the event stream: `approval.request` and
+            // `clarify.request` (answered with `approval.respond` / `clarify.respond`), not the
+            // server requests older sidecars send. Both still notify.
+            "approval.request" => {
+                let prompt_id = str_of(&payload, "prompt_id");
+                let mut choices: Vec<String> = payload
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect())
+                    .unwrap_or_default();
+                if choices.is_empty() {
+                    choices = vec!["once".into(), "session".into(), "deny".into()];
+                }
+                chat.running = true;
+                chat.activity = Some("Waiting for your approval".into());
+                let what = [str_of(&payload, "description"), str_of(&payload, "command")].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
+                self.notices.push((key.clone(), "Approval needed".into(), first_line(&what)));
+                chat.items.push(Item::Approval(Approval {
+                    request: Value::Null,
+                    prompt_id: Some(prompt_id).filter(|id| !id.is_empty()),
+                    command: str_of(&payload, "command"),
+                    description: str_of(&payload, "description"),
+                    choices,
+                    outcome: None,
+                }));
+            }
+            "clarify.request" => {
+                let prompt_id = str_of(&payload, "prompt_id");
+                let questions: Vec<Question> = match payload.get("questions").and_then(Value::as_array) {
+                    Some(qs) => qs
+                        .iter()
+                        .map(|q| Question {
+                            qid: Some(str_of(q, "qid")).filter(|s| !s.is_empty()).unwrap_or_else(|| prompt_id.clone()),
+                            text: str_of(q, "question"),
+                            choices: q
+                                .get("choices")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect())
+                                .unwrap_or_default(),
+                            answer: TextEdit::new(""),
+                        })
+                        .collect(),
+                    None => vec![Question {
+                        qid: prompt_id.clone(),
+                        text: str_of(&payload, "question"),
+                        choices: payload
+                            .get("choices")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect())
+                            .unwrap_or_default(),
+                        answer: TextEdit::new(""),
+                    }],
+                };
+                chat.running = true;
+                chat.activity = Some("Waiting for your answer".into());
+                let q = questions.first().map(|q| q.text.clone()).unwrap_or_default();
+                self.notices.push((key.clone(), "Hermes has a question".into(), first_line(&q)));
+                chat.items.push(Item::Clarify(Clarify {
+                    request: Value::Null,
+                    prompt_id: Some(prompt_id).filter(|id| !id.is_empty()),
+                    questions,
+                    outcome: None,
+                }));
+            }
+            "approval.settled" | "clarify.settled" => {
+                let id = str_of(&payload, "prompt_id");
+                for item in chat.items.iter_mut() {
+                    match item {
+                        Item::Approval(a) if a.outcome.is_none() && a.prompt_id.as_deref() == Some(id.as_str()) => a.outcome = Some("resolved".into()),
+                        Item::Clarify(c) if c.outcome.is_none() && c.prompt_id.as_deref() == Some(id.as_str()) => c.outcome = Some("resolved".into()),
+                        _ => {}
+                    }
+                }
+            }
             "message.complete" => {
                 if let Some(u) = payload.get("usage") {
                     chat.set_usage(u);
@@ -2791,8 +2922,8 @@ impl Hermes {
                 let id = str_of(&payload, "id");
                 for item in chat.items.iter_mut() {
                     match item {
-                        Item::Approval(a) if a.outcome.is_none() && a.request.as_str() == Some(&id) => a.outcome = Some("withdrawn".into()),
-                        Item::Clarify(c) if c.outcome.is_none() && c.request.as_str() == Some(&id) => c.outcome = Some("withdrawn".into()),
+                        Item::Approval(a) if a.outcome.is_none() && (a.request.as_str() == Some(&id) || a.prompt_id.as_deref() == Some(id.as_str())) => a.outcome = Some("withdrawn".into()),
+                        Item::Clarify(c) if c.outcome.is_none() && (c.request.as_str() == Some(&id) || c.prompt_id.as_deref() == Some(id.as_str())) => c.outcome = Some("withdrawn".into()),
                         _ => {}
                     }
                 }
@@ -2830,6 +2961,7 @@ impl Hermes {
                 self.notices.push((key.clone(), "Approval needed".into(), first_line(&what)));
                 chat.items.push(Item::Approval(Approval {
                     request: id,
+                    prompt_id: None,
                     command: str_of(&params, "command"),
                     description: str_of(&params, "description"),
                     choices,
@@ -2859,7 +2991,7 @@ impl Hermes {
                 chat.activity = Some("Waiting for your answer".into());
                 let q = params.get("questions").and_then(|q| q.get(0)).map(|q| str_of(q, "question")).unwrap_or_default();
                 self.notices.push((key.clone(), "Hermes has a question".into(), first_line(&q)));
-                chat.items.push(Item::Clarify(Clarify { request: id, questions, outcome: None }));
+                chat.items.push(Item::Clarify(Clarify { request: id, prompt_id: None, questions, outcome: None }));
             }
             _ => {
                 self.net.send(&json!({"jsonrpc": "2.0", "id": id,

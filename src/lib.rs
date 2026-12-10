@@ -107,6 +107,10 @@ pub(crate) struct State {
     steer_edit: TextEdit,
     /// A tapped notification: open it once a newer listing (past this `list_seq`) arrives.
     pending_open: Option<(PendingOpen, u64)>,
+    /// Whether the app's window has native focus (kept by `on_focus`, so a notice queued in the
+    /// moment before the window lost focus posts then, not never). `None` until the first event:
+    /// ask the platform, as before.
+    window_focused: Option<bool>,
     /// The scheduled task whose Delete asks to be pressed again.
     confirm_delete: Option<String>,
     /// Narrow windows (phones) show the chat list or a page full screen, not side by side:
@@ -425,6 +429,12 @@ impl State {
     /// System notifications for what needs the user, or finished, while they're elsewhere:
     /// only when the window isn't focused. A click opens that chat.
     fn post_notices(&mut self) {
+        let focused = !cfg!(target_os = "android")
+            && self.window_focused.unwrap_or_else(rune_notify::app_focused);
+        self.post_notices_when_focused(focused);
+    }
+
+    fn post_notices_when_focused(&mut self, focused: bool) {
         if let Some((what, seq)) = self.pending_open.take() {
             if self.h.list_seq > seq {
                 match what {
@@ -435,17 +445,21 @@ impl State {
                 self.pending_open = Some((what, seq));
             }
         }
-        if self.h.notices.is_empty() {
-            return;
-        }
-        let notices = std::mem::take(&mut self.h.notices);
-        // On Android the Kotlin side knows whether the app is on screen, and drops them there.
-        if !cfg!(target_os = "android") && rune_notify::app_focused() {
-            return;
-        }
-        for (chat, title, body) in notices {
+        // On Android the Kotlin side knows whether the app is on screen, and drops them there:
+        // `post_notices` passes `focused: false` there and `post_notice` is a no-op.
+        for (chat, title, body) in self.take_notices(focused) {
             let title = if title.is_empty() { self.h.row(&chat).map(|r| r.display_title().to_owned()).unwrap_or_else(|| "Hermes".into()) } else { title };
             post_notice(chat, title, body);
+        }
+    }
+
+    /// What to post now. A focused window takes nothing: the notice stays queued, so a turn that
+    /// finished in the moment before the window lost focus is not lost with it.
+    fn take_notices(&mut self, focused: bool) -> Vec<(String, String, String)> {
+        if focused || self.h.notices.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.h.notices)
         }
     }
 
@@ -3209,6 +3223,7 @@ fn new_state(net: Net, cfg: Config) -> State {
         steer: None,
         steer_edit: TextEdit::new(""),
         pending_open: None,
+        window_focused: None,
         confirm_delete: None,
         list_open: true,
         narrow: std::cell::Cell::new(false),
@@ -3342,6 +3357,15 @@ pub fn run() {
     app.color_scheme(cfg.color_scheme())
     .init(move || new_state(net, cfg))
     .on_ready(move |_| handle.update(|s, _| s.connect()))
+    // Native focus is the honest answer to "is the person looking at the app": a notice queued
+    // while it was focused posts the moment it loses focus, and one that arrives unfocused posts
+    // at once.
+    .on_focus(|s: &mut State, focused: bool, _| {
+        s.window_focused = Some(focused);
+        if !focused {
+            s.post_notices();
+        }
+    })
     .run();
 }
 

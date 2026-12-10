@@ -650,6 +650,100 @@ mod tests {
     }
 
     #[test]
+    fn a_session_socket_turn_queues_a_notice() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| {
+            s.open(None);
+            s.composer = rune::TextEdit::new("Hola");
+            s.send();
+        });
+        settle(&mut rt);
+        let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").unwrap()["id"].as_u64().unwrap();
+        answer(&mut rt, create, json!({"session_id": "rt-9", "stored_session_id": "s9",
+            "subscription_id": "sub-1", "execution_generation": 3, "info": {}}));
+        rt.update(|s, _| feed(s, json!({"jsonrpc": "2.0", "method": "event", "params": {
+            "type": "message.complete", "session_id": "s9", "execution_generation": 4,
+            "payload": {"text": "Listo.", "status": "complete"}}})));
+        assert_eq!(rt.state.h.notices, vec![("s9".into(), String::new(), "Listo.".into())]);
+    }
+
+    #[test]
+    fn a_turn_in_a_listed_chat_queues_a_notice_even_before_it_is_opened() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| feed(s, json!({"jsonrpc": "2.0", "method": "event", "params": {
+            "type": "message.complete", "session_id": "s2", "payload": {"text": "Dinner is planned."}}})));
+        assert_eq!(rt.state.h.notices, vec![("s2".into(), String::new(), "Dinner is planned.".into())]);
+    }
+
+    #[test]
+    fn a_scheduled_run_still_queues_a_notice() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| feed(s, json!({"jsonrpc": "2.0", "method": "event", "params": {
+            "type": "message.complete", "session_id": "c1", "payload": {"text": "Your briefing."}}})));
+        assert_eq!(rt.state.h.notices, vec![("c1".into(), String::new(), "Your briefing.".into())]);
+    }
+
+    #[test]
+    fn an_approval_request_event_queues_a_notice_and_answers_on_the_session_socket() {
+        let mut rt = desktop(exchanges_1_0);
+        rt.update(|s, _| feed(s, json!({"jsonrpc": "2.0", "method": "event", "params": {
+            "type": "approval.request", "session_id": "s1", "execution_generation": 5,
+            "payload": {"prompt_id": "p-1", "command": "rm -rf build", "description": "Delete build",
+                "choices": ["once", "deny"]}}})));
+        assert_eq!(rt.state.h.notices, vec![("s1".into(), "Approval needed".into(), "Delete build".into())]);
+        let last = rt.state.h.chats["s1"].items.len() - 1;
+        assert!(matches!(&rt.state.h.chats["s1"].items[last], crate::hermes::Item::Approval(a)
+            if a.prompt_id.as_deref() == Some("p-1")));
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.answer_approval("s1", last, "once"));
+        let sent = calls(&rt, from);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, "approval.respond");
+        assert_eq!(sent[0].2, json!({"session_id": "s1", "execution_generation": 5,
+            "prompt_id": "p-1", "response": {"choice": "once"}}));
+        // The settled event closes the card once, wherever its answer came from.
+        rt.update(|s, _| feed(s, json!({"jsonrpc": "2.0", "method": "event", "params": {
+            "type": "approval.settled", "session_id": "s1",
+            "payload": {"prompt_id": "p-1", "execution_generation": 5}}})));
+        assert!(matches!(&rt.state.h.chats["s1"].items[last], crate::hermes::Item::Approval(a)
+            if a.outcome.as_deref() == Some("once")));
+    }
+
+    #[test]
+    fn a_clarify_request_event_queues_a_notice_and_answers_on_the_session_socket() {
+        let mut rt = desktop(exchanges_1_0);
+        rt.update(|s, _| feed(s, json!({"jsonrpc": "2.0", "method": "event", "params": {
+            "type": "clarify.request", "session_id": "s1", "execution_generation": 6,
+            "payload": {"prompt_id": "q-1", "question": "Which environment?",
+                "choices": ["staging", "production"]}}})));
+        assert_eq!(rt.state.h.notices, vec![("s1".into(), "Hermes has a question".into(), "Which environment?".into())]);
+        let last = rt.state.h.chats["s1"].items.len() - 1;
+        rt.update(|s, _| {
+            if let crate::hermes::Item::Clarify(c) = &mut s.h.chats.get_mut("s1").unwrap().items[last] {
+                c.questions[0].answer = rune::TextEdit::new("staging");
+            }
+        });
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.answer_clarify("s1", last, false));
+        let sent = calls(&rt, from);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, "clarify.respond");
+        assert_eq!(sent[0].2, json!({"session_id": "s1", "execution_generation": 6,
+            "prompt_id": "q-1", "response": {"answer": "staging"}}));
+    }
+
+    #[test]
+    fn queued_notices_survive_a_focused_window() {
+        let mut rt = desktop(connected);
+        rt.state.h.notices.push(("s1".into(), "Done".into(), "All clear.".into()));
+        rt.state.post_notices_when_focused(true);
+        assert_eq!(rt.state.h.notices.len(), 1, "nothing posts while focused, and the notice is not lost");
+        let posted = rt.state.take_notices(false);
+        assert_eq!(posted, vec![("s1".into(), "Done".into(), "All clear.".into())]);
+        assert!(rt.state.h.notices.is_empty());
+    }
+
+    #[test]
     fn stop_names_the_running_generation_on_the_session_socket() {
         let mut rt = desktop(connected);
         rt.update(|s, _| {
