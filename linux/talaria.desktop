@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Talaria
+GenericName=Hermes Agent client
+Comment=A small, fast native client for a remote Hermes Agent
+Exec=talaria
+Icon=talaria
+Terminal=false
+Categories=Network;Chat;
+Keywords=hermes;agent;chat;
+StartupWMClass=talaria

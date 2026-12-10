@@ -86,6 +86,16 @@ Builds the release exe and wraps it with Inno Setup 6 (`winget install JRSoftwar
 uninstaller, and upgrades an earlier install in place. Uninstalling leaves the settings in
 `%APPDATA%\talaria`.
 
+## Linux package
+
+```sh
+bash linux/build.sh   # target/linux/talaria-<version>-linux-x64.pkg.tar.zst, plus the portable binary
+```
+
+Runs on Arch or CachyOS (Rust and `base-devel`) and builds for any x64 CPU. Install with
+`sudo pacman -U <file>`: it adds `talaria` and a launcher entry, and upgrades an earlier install;
+`sudo pacman -R talaria` removes it and leaves the settings in `~/.config/talaria`. Works on Wayland and X11.
+
 ## Android
 
 ```sh
@@ -153,6 +163,7 @@ on Rune's first frame, Rune's own `android-hello` included; use a real device.
 | `src/hermes.rs` | Sessions, transcripts and the protocol (`session.list/resume/create`, `prompt.submit`, events, approvals; edits are a truncating `prompt.submit`, rewinds `session.undo` per turn, forks `session.branch`) |
 | `src/lib.rs` | The UI (rune-kit `SplitView`, virtualised `Sidebar`, `Markdown`, `TextArea`) and `run()`; `src/main.rs` calls it on desktop |
 | `android/` | `AndroidManifest.xml` and `build.sh`, which packages the APK |
+| `linux/` | The pacman package (`PKGBUILD`, launcher entry) and `build.sh`, which builds it |
 | `windows/` | The Inno Setup script and `build.sh`, which builds the installer |
 | `hermes-plugin/talaria` | The Hermes plugin: push hooks, the `talaria` platform, and the app's registration API |
 | `relay/` | The push relay (Cloudflare Worker): forwards sealed pushes to FCM |

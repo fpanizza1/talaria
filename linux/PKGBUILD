@@ -1,0 +1,27 @@
+# Packs the binary linux/build.sh built (which passes the TALARIA_* variables);
+# not a PKGBUILD to run on its own. Settings (~/.config/talaria) are left alone on removal.
+pkgname=talaria
+pkgver="$TALARIA_VERSION"
+pkgrel=1
+pkgdesc="A small, fast native client for a remote Hermes Agent"
+arch=(x86_64)
+url="https://github.com/fpanizza1/talaria"
+license=(MIT)
+# Rune opens the window libraries at run time (dlopen), so they don't show up in ldd.
+depends=("glibc>=$TALARIA_GLIBC" libgcc wayland libxkbcommon vulkan-icd-loader hicolor-icon-theme)
+optdepends=(
+  'vulkan-driver: GPU rendering (without one, Talaria draws on the CPU)'
+  'xdg-desktop-portal: the file picker for attachments'
+  'libxkbcommon-x11: X11 sessions'
+  'libxcursor: X11 sessions'
+  'libxi: X11 sessions'
+)
+options=(!strip !debug)
+
+package() {
+  install -Dm755 "$TALARIA_BIN" "$pkgdir/usr/bin/talaria"
+  install -Dm644 "$TALARIA_ROOT/linux/talaria.desktop" "$pkgdir/usr/share/applications/talaria.desktop"
+  install -Dm644 "$TALARIA_ROOT/assets/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/talaria.png"
+  install -Dm644 "$TALARIA_ROOT/assets/icon-48.png" "$pkgdir/usr/share/icons/hicolor/48x48/apps/talaria.png"
+  install -Dm644 "$TALARIA_ROOT/LICENSE" "$pkgdir/usr/share/licenses/talaria/LICENSE"
+}

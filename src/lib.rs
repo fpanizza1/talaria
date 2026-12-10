@@ -3244,6 +3244,9 @@ fn post_notice(chat: String, title: String, body: String) {
 fn post_notice(_chat: String, _title: String, _body: String) {}
 
 pub fn run() {
+    // Linux: ties the window to linux/talaria.desktop, for its name and icon in the taskbar.
+    #[cfg(target_os = "linux")]
+    rune::set_app_id("talaria");
     let mut spec = AppSpec::new("Talaria", (1120.0, 740.0), || unreachable!(), view);
     spec.min_size = Some((560.0, 400.0));
     spec.on_key = Some(on_key);
