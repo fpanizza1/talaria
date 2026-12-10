@@ -44,7 +44,9 @@ fn connected(s: &mut State) {
     ];
     let sessions: Vec<Value> =
         rows.iter().map(|(id, t, p, src)| json!({"id": id, "title": t, "preview": p, "source": src, "started_at": 0, "message_count": 4})).collect();
-    feed(s, json!({"jsonrpc": "2.0", "id": 2, "result": {"sessions": sessions}}));
+    feed(s, json!({"jsonrpc": "2.0", "id": 2, "result": {"sessions": []}})); // the live chats; asks for the stored ones
+    let id = s.h.last_id();
+    feed(s, json!({"jsonrpc": "2.0", "id": id, "result": {"sessions": sessions}}));
     feed(s, json!({"jsonrpc": "2.0", "id": 4, "result": {"provider": "anthropic", "model": "claude-sonnet-5-5", "providers": [
         {"slug": "anthropic", "name": "Anthropic", "authenticated": true, "models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]},
         {"slug": "deepseek", "name": "DeepSeek", "authenticated": true, "models": ["deepseek-flash", "deepseek-reasoner"]},
@@ -1191,5 +1193,39 @@ mod tests {
         for key in ["head/Community", "hub/notion-sync", "hub/skills-sh/x/notion-db", "market-timeouts"] {
             assert!(rt.find(key).is_some(), "{key} on screen");
         }
+    }
+
+    /// Hermes 1.0 leaves a running chat out of its stored listing: a refresh keeps it all the same.
+    #[test]
+    fn a_running_chat_stays_listed() {
+        let mut rt = desktop(connected);
+        let row = |id: &str, title: &str| json!({"id": id, "title": title, "source": "cli", "started_at": 1, "message_count": 2});
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.refresh_list());
+        let sent = calls(&rt, from);
+        assert_eq!((sent.len(), &sent[0].2["scope"]), (1, &json!("live")));
+        answer(&mut rt, sent[0].0, json!({"sessions": [row("run", "Running"), row("s1", "Just ended")]}));
+        let sent = calls(&rt, from);
+        assert_eq!((sent.len(), &sent[1].2["scope"]), (2, &json!("stored")));
+        answer(&mut rt, sent[1].0, json!({"sessions": [row("s1", "Just ended"), row("s2", "Old")]}));
+        let mut ids: Vec<&str> = rt.state.h.sessions.iter().map(|r| r.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["run", "s1", "s2"], "both listings, a chat in both once");
+        assert!(rt.find("s:run").is_some(), "the running chat is in the sidebar");
+    }
+
+    /// A backend older than 1.0 refuses `scope`: one listing, in its own format.
+    #[test]
+    fn an_older_backend_lists_once() {
+        let mut rt = desktop(connected);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.refresh_list());
+        let id = calls(&rt, from)[0].0;
+        rt.update(|s, _| feed(s, json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "invalid_params"}})));
+        let sent = calls(&rt, from);
+        assert_eq!((sent.len(), &sent[1].2), (2, &json!({"limit": 300})));
+        answer(&mut rt, sent[1].0, json!({"sessions": [{"id": "old", "title": "Old", "message_count": 1}]}));
+        assert_eq!(rt.state.h.sessions.len(), 1);
+        assert_eq!(rt.state.h.sent.len(), from + 2);
     }
 }

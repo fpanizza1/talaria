@@ -472,7 +472,9 @@ pub enum Conn {
 }
 
 enum Pending {
-    List,
+    /// A chat listing: `None` is Hermes 1.0's live one, `Some` the stored one (or an older
+    /// backend's only one), with the live rows to add to it.
+    List(Option<Vec<Value>>),
     Resume(String),
     Create,
     /// A `prompt.submit`: its text, and what the user typed for it.
@@ -882,10 +884,15 @@ impl Hermes {
             return;
         }
         self.list_inflight = true;
-        // Hermes 1.0's gateway lists only live sessions unless asked for the stored ones, takes at
-        // most 200, and adds each row's preview only with `picker`; older backends refuse those params.
-        let params = if self.list_legacy { json!({"limit": 300}) } else { json!({"limit": 200, "scope": "stored", "picker": true}) };
-        self.call("session.list", params, Pending::List);
+        // Hermes 1.0's gateway splits its chats: `live` has the ones running or open somewhere,
+        // `stored` the rest. Live goes first, so a chat that ends between the two is in both, not in
+        // neither. Each takes at most 200, and adds the previews only with `picker`; older backends
+        // refuse those params.
+        if self.list_legacy {
+            self.call("session.list", json!({"limit": 300}), Pending::List(Some(Vec::new())));
+        } else {
+            self.call("session.list", json!({"limit": 200, "scope": "live", "picker": true}), Pending::List(None));
+        }
     }
 
     pub fn select(&mut self, id: Option<String>) {
@@ -1973,14 +1980,20 @@ impl Hermes {
             self.canonical = true;
         }
         match why {
-            Pending::List => {
+            Pending::List(None) => {
+                let live = r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+                self.call("session.list", json!({"limit": 200, "scope": "stored", "picker": true}), Pending::List(Some(live)));
+            }
+            Pending::List(Some(mut rows)) => {
                 self.list_inflight = false;
                 self.list_retried = false;
                 self.listed_once = true;
                 self.list_seq += 1;
-                let rows = r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+                rows.extend(r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default());
+                let mut seen = std::collections::HashSet::new();
                 self.sessions = rows
                     .iter()
+                    .filter(|row| seen.insert(str_of(row, "id")))
                     .filter_map(|row| {
                         Some(SessionRow {
                             id: row.get("id")?.as_str()?.to_owned(),
@@ -2420,7 +2433,7 @@ impl Hermes {
             chat.items.push(Item::Error(msg));
         };
         match why {
-            Pending::List => {
+            Pending::List(_) => {
                 self.list_inflight = false;
                 // Refused params: the backend speaks the other listing (older than 1.0, or newer than
                 // the one this ran against last). Resend once in that format.
