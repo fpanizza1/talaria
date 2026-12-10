@@ -746,11 +746,12 @@ mod tests {
     }
 
     #[test]
-    fn queued_notices_survive_a_focused_window() {
+    fn a_focused_window_drops_its_notices() {
         let mut rt = desktop(connected);
         rt.state.h.notices.push(("s1".into(), "Done".into(), "All clear.".into()));
         rt.state.post_notices_when_focused(true);
-        assert_eq!(rt.state.h.notices.len(), 1, "nothing posts while focused, and the notice is not lost");
+        assert!(rt.state.take_notices(false).is_empty(), "what was read in the app never posts on leaving it");
+        rt.state.h.notices.push(("s1".into(), "Done".into(), "All clear.".into()));
         let posted = rt.state.take_notices(false);
         assert_eq!(posted, vec![("s1".into(), "Done".into(), "All clear.".into())]);
         assert!(rt.state.h.notices.is_empty());

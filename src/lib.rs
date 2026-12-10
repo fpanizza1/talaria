@@ -107,9 +107,8 @@ pub(crate) struct State {
     steer_edit: TextEdit,
     /// A tapped notification: open it once a newer listing (past this `list_seq`) arrives.
     pending_open: Option<(PendingOpen, u64)>,
-    /// Whether the app's window has native focus (kept by `on_focus`, so a notice queued in the
-    /// moment before the window lost focus posts then, not never). `None` until the first event:
-    /// ask the platform, as before.
+    /// Whether the app's window has native focus (kept by `on_focus`). `None` until the first
+    /// event: ask the platform.
     window_focused: Option<bool>,
     /// The scheduled task whose Delete asks to be pressed again.
     confirm_delete: Option<String>,
@@ -453,14 +452,11 @@ impl State {
         }
     }
 
-    /// What to post now. A focused window takes nothing: the notice stays queued, so a turn that
-    /// finished in the moment before the window lost focus is not lost with it.
+    /// What to post now. With the window focused the notices are dropped, not kept: they would
+    /// all post on leaving it, for replies already read.
     fn take_notices(&mut self, focused: bool) -> Vec<(String, String, String)> {
-        if focused || self.h.notices.is_empty() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut self.h.notices)
-        }
+        let notices = std::mem::take(&mut self.h.notices);
+        if focused { Vec::new() } else { notices }
     }
 
     /// A notification was tapped: open what it names after the next listing (it may be newer than
@@ -3357,15 +3353,8 @@ pub fn run() {
     app.color_scheme(cfg.color_scheme())
     .init(move || new_state(net, cfg))
     .on_ready(move |_| handle.update(|s, _| s.connect()))
-    // Native focus is the honest answer to "is the person looking at the app": a notice queued
-    // while it was focused posts the moment it loses focus, and one that arrives unfocused posts
-    // at once.
-    .on_focus(|s: &mut State, focused: bool, _| {
-        s.window_focused = Some(focused);
-        if !focused {
-            s.post_notices();
-        }
-    })
+    // Native focus is the honest answer to "is the person looking at the app".
+    .on_focus(|s: &mut State, focused: bool, _| s.window_focused = Some(focused))
     .run();
 }
 
