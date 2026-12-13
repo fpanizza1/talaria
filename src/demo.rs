@@ -564,7 +564,7 @@ mod tests {
         }
         assert!(rt.state.attachments[0].image && !rt.state.attachments[1].image, "a JPEG is an image, a text file isn't");
         let from = rt.state.h.sent.len();
-        rt.update(|s, _| s.send());
+        rt.update(|s, tx| s.send(tx));
         settle(&mut rt);
         assert!(rt.state.attachments.is_empty(), "sent with the message");
         let sent = calls(&rt, from);
@@ -591,7 +591,7 @@ mod tests {
     fn a_failed_upload_fails_the_turn_without_sending() {
         let mut rt = desktop(attach);
         let from = rt.state.h.sent.len();
-        rt.update(|s, _| s.send());
+        rt.update(|s, tx| s.send(tx));
         settle(&mut rt);
         let sent = calls(&rt, from);
         answer(&mut rt, sent[0].0, json!({"attached": true}));
@@ -608,10 +608,10 @@ mod tests {
     #[test]
     fn a_new_chat_uploads_once_it_exists() {
         let mut rt = desktop(connected);
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
             s.open(None);
             s.attachments = vec![crate::hermes::Attachment::new("a.png", b"\x89PNG\r\n\x1a\n....".to_vec())];
-            s.send();
+            s.send(tx);
         });
         settle(&mut rt);
         let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").expect("a session is created")["id"].as_u64().unwrap();
@@ -633,10 +633,10 @@ mod tests {
             (true, json!({"session_id": "rt-9", "stored_session_id": "s9", "subscription_id": "sub-1", "execution_generation": 0, "info": {}})),
         ] {
             let mut rt = desktop(connected);
-            rt.update(|s, _| {
+            rt.update(|s, tx| {
                 s.open(None);
                 s.composer = rune::TextEdit::new("Hola");
-                s.send();
+                s.send(tx);
             });
             settle(&mut rt);
             let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").expect("a session is created")["id"].as_u64().unwrap();
@@ -652,10 +652,10 @@ mod tests {
     #[test]
     fn a_session_socket_turn_queues_a_notice() {
         let mut rt = desktop(connected);
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
             s.open(None);
             s.composer = rune::TextEdit::new("Hola");
-            s.send();
+            s.send(tx);
         });
         settle(&mut rt);
         let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").unwrap()["id"].as_u64().unwrap();
@@ -670,10 +670,10 @@ mod tests {
     #[test]
     fn a_new_chat_is_created_with_the_apps_launch_label() {
         let mut rt = desktop(connected);
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
             s.open(None);
             s.composer = rune::TextEdit::new("Hola");
-            s.send();
+            s.send(tx);
         });
         settle(&mut rt);
         let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").expect("a session is created");
@@ -760,10 +760,10 @@ mod tests {
     #[test]
     fn stop_names_the_running_generation_on_the_session_socket() {
         let mut rt = desktop(connected);
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
             s.open(None);
             s.composer = rune::TextEdit::new("Hola");
-            s.send();
+            s.send(tx);
         });
         settle(&mut rt);
         let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").unwrap()["id"].as_u64().unwrap();
@@ -1109,10 +1109,10 @@ mod tests {
     #[test]
     fn the_session_socket_switches_models_with_a_fenced_mutation() {
         let mut rt = desktop(connected);
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
             s.open(None);
             s.composer = rune::TextEdit::new("Hola");
-            s.send();
+            s.send(tx);
         });
         settle(&mut rt);
         let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").unwrap()["id"].as_u64().unwrap();
@@ -1142,10 +1142,10 @@ mod tests {
     #[test]
     fn an_error_names_the_refused_fields() {
         let mut rt = desktop(connected);
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
             s.open(None);
             s.composer = rune::TextEdit::new("Hola");
-            s.send();
+            s.send(tx);
         });
         settle(&mut rt);
         let create = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.create").unwrap()["id"].as_u64().unwrap();

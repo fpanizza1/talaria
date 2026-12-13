@@ -125,6 +125,11 @@ pub(crate) struct State {
     open_tools: HashSet<String>,
     /// The user message being edited in place: chat, item.
     editing: Option<(String, usize)>,
+    /// A chat just opened, whose transcript should land on the start of the message to read
+    /// (the latest reply if it was unread, else the newest message) once that row mounts.
+    land: Option<(String, bool)>,
+    /// The chat whose transcript that landing let go of the bottom: a send follows it again.
+    landed: Option<String>,
     edit: TextEdit,
     /// The popup over the chat (see [`Popup`]), and how many have been shown: a timer closes
     /// the one it was started for, not a newer one.
@@ -241,7 +246,11 @@ impl State {
         self.connect();
     }
 
-    fn send(&mut self) {
+    fn send(&mut self, tx: &mut Tx) {
+        self.land = None;
+        if let Some(key) = self.landed.take().filter(|k| self.h.selected.as_ref() == Some(k)) {
+            tx.scroll_to_bottom(format!("transcript/{key}"));
+        }
         let text = std::mem::take(&mut self.composer.text);
         self.composer = TextEdit::new("");
         self.composer.focused = true;
@@ -388,6 +397,15 @@ impl State {
         // On a phone, opening a chat is for reading it: the keyboard stays down until the
         // composer is tapped. A new chat is for typing.
         let read_first = cfg!(target_os = "android") && id.is_some();
+        // Choosing the chat already on screen leaves its rows mounted and its scroll where it is.
+        let showing = self.page == Page::Chat && !(self.narrow.get() && self.list_open) && self.h.selected == id;
+        if !showing {
+            self.land = id.clone().map(|id| {
+                let unread = self.h.chats.get(&id).is_some_and(|c| c.unread);
+                (id, unread)
+            });
+            self.landed = None;
+        }
         self.h.select(id);
         self.page = Page::Chat;
         self.list_open = false;
@@ -1395,6 +1413,23 @@ fn card(k: &Kit) -> El {
     col().w_full().gap(10.0).padding(14.0).radius(10.0).fill(k.c.layer_01).border(1.0, k.c.border_base)
 }
 
+/// Once the row the opened chat lands on mounts, scrolls its transcript so the row's top shows
+/// at the top of the view, where the body's padding would put a first message. Later passes
+/// leave the reader's scroll alone.
+fn land_on(row: El, chat: &str, target: Option<String>) -> El {
+    let Some(target) = target else { return row };
+    let chat = chat.to_owned();
+    row.on_mount(move |s: &mut State, tx: &mut Tx| {
+        if s.land.as_ref().is_none_or(|(id, _)| *id != chat) {
+            return;
+        }
+        s.land = None;
+        s.landed = Some(chat.clone());
+        tx.release_stick_bottom(format!("transcript/{chat}"));
+        tx.scroll_key_to(target.clone(), 20.0);
+    })
+}
+
 fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let key = s.h.selected.clone().unwrap_or_default();
@@ -1409,15 +1444,25 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         }
         Some(chat) if !chat.items.is_empty() || chat.rewinding => {
             let ends = exchange_ends(chat);
+            // Where a just-opened chat lands: an unread chat on the start of its latest reply
+            // (the first row after the last user message), any other on its newest message.
+            let land = s.land.as_ref().filter(|(id, _)| *id == key).map(|&(_, unread)| {
+                let last = chat.items.len() - 1;
+                let reply = chat.items.iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |u| (u + 1).min(last));
+                if unread { reply } else { chat.items.iter().rposition(|i| matches!(i, Item::Assistant { .. })).unwrap_or(last) }
+            });
             // Two or more tool calls in a row fold into one line.
             let mut i = 0;
             while i < chat.items.len() {
                 let end = (i..chat.items.len()).find(|&j| !matches!(chat.items[j], Item::Tool { .. })).unwrap_or(chat.items.len());
                 if end - i >= 2 {
-                    body = body.child(tool_group(s, &key, chat, i, end, k, dark, touch));
+                    let group = tool_group(s, &key, chat, i, end, k, dark, touch);
+                    let target = land.filter(|t| (i..end).contains(t)).map(|_| format!("tools/{key}/{i}"));
+                    body = body.child(land_on(group, &key, target));
                     i = end;
                 } else {
-                    body = body.child(message(s, &key, chat, i, &ends, k, dark, touch));
+                    let target = (land == Some(i)).then(|| format!("item/{key}/{i}"));
+                    body = body.child(land_on(message(s, &key, chat, i, &ends, k, dark, touch), &key, target));
                     i += 1;
                 }
             }
@@ -1469,7 +1514,7 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
     } else if empty || !connected {
         IconButton::new(&ARROW_UP).variant(IconButtonVariant::Neutral).label("Send").build(k)
     } else {
-        IconButton::new(&ARROW_UP).variant(IconButtonVariant::Contrast).label("Send").help("Send (Enter)").on_press_tx(|s: &mut State, _| s.send()).build(k)
+        IconButton::new(&ARROW_UP).variant(IconButtonVariant::Contrast).label("Send").help("Send (Enter)").on_press_tx(|s: &mut State, tx| s.send(tx)).build(k)
     };
     let editor = TextArea::new(&s.composer)
         .placeholder(if connected { "Message Hermes" } else { "Waiting for the connection…" })
@@ -1484,10 +1529,10 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         // Enter sends and Shift+Enter breaks the line; a phone keyboard has no Shift+Enter, so
         // there Enter breaks the line and the button sends.
         .return_inserts_newline(cfg!(target_os = "android"))
-        .on_submit(|s: &mut State, _| {
+        .on_submit(|s: &mut State, tx| {
             // As with the button: offline, the draft stays.
             if s.h.conn == Conn::Connected {
-                s.send();
+                s.send(tx);
             }
         })
         // While slash completions show: arrows pick, Tab or Enter put one in (Enter sends once
@@ -3227,6 +3272,8 @@ fn new_state(net: Net, cfg: Config) -> State {
         hover_msg: None,
         open_tools: HashSet::new(),
         editing: None,
+        land: None,
+        landed: None,
         edit: TextEdit::new(""),
         popup: None,
         slash_sel: 0,
