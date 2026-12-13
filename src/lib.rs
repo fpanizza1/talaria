@@ -640,16 +640,17 @@ fn entries(s: &State) -> Vec<Entry> {
 
 fn grouped(s: &State, visible: &[usize]) -> Vec<Entry> {
     // Channels in order of their most recent chat; chats keep their recency order within one.
-    let mut order: Vec<String> = Vec::new();
+    // One pass, each chat's label made once: this runs on every view (each streamed token).
+    let mut order: Vec<(String, Vec<usize>)> = Vec::new();
     for &i in visible {
         let label = channel_label(&s.h.sessions[i].source);
-        if !order.contains(&label) {
-            order.push(label);
+        match order.iter_mut().find(|(l, _)| *l == label) {
+            Some((_, members)) => members.push(i),
+            None => order.push((label, vec![i])),
         }
     }
     let mut out = Vec::with_capacity(visible.len() + order.len());
-    for label in order {
-        let members: Vec<usize> = visible.iter().copied().filter(|&i| channel_label(&s.h.sessions[i].source) == label).collect();
+    for (label, members) in order {
         let collapsed = s.collapsed.contains(&label);
         out.push(Entry::Channel { source: label.clone(), count: members.len(), collapsed });
         if !collapsed {
@@ -674,7 +675,7 @@ fn entry_key(s: &State, e: &Entry) -> String {
     }
 }
 
-fn entry_row(s: &State, e: &Entry, k: &Kit) -> El {
+fn entry_row(s: &State, e: &Entry, k: &Kit, dark: bool) -> El {
     match e {
         Entry::Channel { source, count, collapsed } => {
             let label = source.clone();
@@ -724,50 +725,69 @@ fn entry_row(s: &State, e: &Entry, k: &Kit) -> El {
         }
         Entry::Chat(i) => {
             let r = &s.h.sessions[*i];
-            let chat = s.h.chats.get(&r.id);
             let subtitle = if s.cfg.group_by_channel {
                 if r.title.trim().is_empty() { String::new() } else { r.preview.clone() }
             } else {
                 when(s.h.last_activity(r))
             };
-            let (id, rename_id, menu_id) = (r.id.clone(), r.id.clone(), r.id.clone());
-            let mut row = SidebarRow::new(r.display_title().to_owned())
-                .height(ROW)
-                .subtitle(subtitle)
-                .selected(s.h.selected.as_deref() == Some(r.id.as_str()) && s.page == Page::Chat)
-                .on_select(move |s: &mut State, _| s.open(Some(id.clone())))
-                .on_double_click(move |s: &mut State, _| s.start_rename(&rename_id));
-            if s.renaming.as_deref() == Some(r.id.as_str()) {
-                row = row.renaming(
-                    &s.rename,
-                    |s: &mut State| &mut s.rename,
-                    |s: &mut State, _| {
-                        if let Some(id) = s.renaming.take() {
-                            let title = s.rename.text.clone();
-                            s.h.rename(&id, &title);
-                        }
-                    },
-                    |s: &mut State, _| s.renaming = None,
-                );
-            }
-            if let Some(c) = chat {
+            let selected = s.h.selected.as_deref() == Some(r.id.as_str()) && s.page == Page::Chat;
+            // 0: none, 1: needs attention, 2: busy, 3: unread.
+            let status = s.h.chats.get(&r.id).map_or(0u8, |c| {
                 if c.needs_attention() {
-                    row = row.status(RowStatus::Attention);
+                    1
                 } else if c.running {
-                    row = row.status(RowStatus::Busy);
+                    2
                 } else if c.unread {
-                    row = row.status(RowStatus::Unread);
+                    3
+                } else {
+                    0
                 }
-            }
-            row.build(k).on_secondary_press(move |s: &mut State, p, _| {
+            });
+            let renaming = s.renaming.as_deref() == Some(r.id.as_str());
+            let build = || {
+                let (id, rename_id, menu_id) = (r.id.clone(), r.id.clone(), r.id.clone());
+                let mut row = SidebarRow::new(r.display_title().to_owned())
+                    .height(ROW)
+                    .subtitle(subtitle.clone())
+                    .selected(selected)
+                    .on_select(move |s: &mut State, _| s.open(Some(id.clone())))
+                    .on_double_click(move |s: &mut State, _| s.start_rename(&rename_id));
+                if renaming {
+                    row = row.renaming(
+                        &s.rename,
+                        |s: &mut State| &mut s.rename,
+                        |s: &mut State, _| {
+                            if let Some(id) = s.renaming.take() {
+                                let title = s.rename.text.clone();
+                                s.h.rename(&id, &title);
+                            }
+                        },
+                        |s: &mut State, _| s.renaming = None,
+                    );
+                }
+                match status {
+                    1 => row = row.status(RowStatus::Attention),
+                    2 => row = row.status(RowStatus::Busy),
+                    3 => row = row.status(RowStatus::Unread),
+                    _ => {}
+                }
+                row.build(k).on_secondary_press(move |s: &mut State, p, _| {
                     s.msg_menu = None;
                     s.menu = Some((menu_id.clone(), p));
                 })
+            };
+            // Every view (each streamed token) rebuilds the rows on screen: a row that looks the
+            // same is reused. The one being renamed holds a live text field, so it is built.
+            if renaming {
+                build()
+            } else {
+                memo(format!("row/{}", r.id), (r.display_title(), &subtitle, selected, status, dark), build)
+            }
         }
     }
 }
 
-fn sidebar(s: &State, k: &Kit) -> El {
+fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
     let c = &k.c;
     let new_chat = SidebarRow::new("New chat")
         .icon(&rune_kit::glyphs::PLUS)
@@ -876,7 +896,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
     sb.virtual_rows(
         keys.len(),
         move |s: &State, i| Cow::Owned(keys.get(i).map(|e| entry_key(s, e)).unwrap_or_default()),
-        move |s: &State, i| rows.get(i).map(|e| entry_row(s, e, &kit)).unwrap_or_else(el),
+        move |s: &State, i| rows.get(i).map(|e| entry_row(s, e, &kit, dark)).unwrap_or_else(el),
     )
     .build(k)
 }
@@ -1000,12 +1020,12 @@ fn update_card(s: &State, k: &Kit) -> Option<El> {
         card = card.child(
             row()
                 .gap(6.0)
-                .child(Button::new(label).variant(ButtonVariant::Submit).control_size(ControlSize::Small).on_press_tx(|s: &mut State, tx| s.start_update(tx)).build(k))
+                .child(Button::new(label).variant(ButtonVariant::Submit).control_size(ControlSize::Small).on_press(|s: &mut State, tx: &mut Tx| s.start_update(tx)).build(k))
                 .child(
                     Button::new("What's new")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |_: &mut State, tx| {
+                        .on_press(move |_: &mut State, tx: &mut Tx| {
                             let _ = tx.open_url(&page);
                         })
                         .build(k),
@@ -1052,11 +1072,15 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool, select:
             bubble
         }),
         // Tables keep their columns and scroll sideways when wider than the pane (a phone's
-        // above all); code still wraps.
+        // above all); code still wraps. Windowed: a long reply (over 32 blocks, or a table over
+        // 32 rows) builds and lays out only what is near the transcript's view, copy still
+        // taking the whole of it, and a streaming one appends its new blocks without re-measuring.
         Item::Assistant { text: t, streaming: false } => memo(format!("a/{chat_key}/{i}"), (t.len(), dark, select), || {
-            col().w_full().child(Markdown::new(t.clone()).selectable(select).on_link_tx(open_link).wrap_anywhere(true).scroll_wide(true).wrap_code(true).build(k))
+            col().w_full().child(Markdown::new(t.clone()).selectable(select).on_link_tx(open_link).wrap_anywhere(true).scroll_wide(true).wrap_code(true).windowed(true).build(k))
         }),
-        Item::Assistant { text: t, streaming: true } => col().w_full().child(Markdown::new(t.clone()).streaming(true).on_link_tx(open_link).wrap_anywhere(true).scroll_wide(true).wrap_code(true).build(k)),
+        Item::Assistant { text: t, streaming: true } => {
+            col().w_full().child(Markdown::new(t.clone()).streaming(true).on_link_tx(open_link).wrap_anywhere(true).scroll_wide(true).wrap_code(true).windowed(true).build(k))
+        }
         Item::Tool { name, context, summary, done, .. } => {
             let mark = if *done { el().size(6.0, 6.0).radius(3.0).fill(c.text_faint) } else { rune_kit::Spinner::new().build(k) };
             let mut line = row()
@@ -1246,7 +1270,7 @@ fn message(s: &State, key: &str, chat: &Chat, i: usize, ends: &Ends, k: &Kit, da
             let mut bar = row().h(26.0).gap(2.0).center_y();
             if show {
                 let t = t.clone();
-                bar = bar.child(action(&rune_kit::glyphs::COPY, "Copy", "Copy this reply").on_press_tx(move |_: &mut State, tx| tx.copy(t.clone())).build(k));
+                bar = bar.child(action(&rune_kit::glyphs::COPY, "Copy", "Copy this reply").on_press(move |_: &mut State, tx: &mut Tx| tx.copy(t.clone())).build(k));
                 if s.h.can_fork(key) {
                     let k1 = key.to_owned();
                     bar = bar.child(action(&FORK, "Fork", "Fork: a new chat with everything up to here").on_press(move |s: &mut State| s.fork_at(&k1, i)).build(k));
@@ -1514,7 +1538,7 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
     } else if empty || !connected {
         IconButton::new(&ARROW_UP).variant(IconButtonVariant::Neutral).label("Send").build(k)
     } else {
-        IconButton::new(&ARROW_UP).variant(IconButtonVariant::Contrast).label("Send").help("Send (Enter)").on_press_tx(|s: &mut State, tx| s.send(tx)).build(k)
+        IconButton::new(&ARROW_UP).variant(IconButtonVariant::Contrast).label("Send").help("Send (Enter)").on_press(|s: &mut State, tx: &mut Tx| s.send(tx)).build(k)
     };
     let editor = TextArea::new(&s.composer)
         .placeholder(if connected { "Message Hermes" } else { "Waiting for the connection…" })
@@ -1560,7 +1584,7 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         .variant(IconButtonVariant::Ghost)
         .label("Attach")
         .help("Attach photos or files")
-        .on_press_tx(|s: &mut State, tx| s.pick_attachments(tx))
+        .on_press(|s: &mut State, tx: &mut Tx| s.pick_attachments(tx))
         .build(k)
         .key("attach");
     let mut bar = row().w_full().center_y().gap(6.0).child(clip).child(model_picker(s, k, layer)).child(el().grow(1.0));
@@ -3040,7 +3064,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if narrow && s.list_open {
         // Phone layout, the chat list: the sidebar, full screen.
         let h = (window_h - top - bottom.max(keyboard) - 2.0 * FRAME).max(0.0);
-        let list = col().w_full().h_full().fill(k.c.bg_deep).px(12.0).py(FRAME).child(sidebar(s, &k).w_full().h(h));
+        let list = col().w_full().h_full().fill(k.c.bg_deep).px(12.0).py(FRAME).child(sidebar(s, &k, dark).w_full().h(h));
         return finish(s, cx, &k, list, layer);
     }
     let main = match s.page {
@@ -3081,7 +3105,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             const STRIP: f32 = 48.0;
             let (_, window_h) = cx.window_size();
             // (The split view sizes the element it's given to its pane, so the height goes on a child.)
-            col().child(sidebar(s, &k).h((window_h - FRAME).max(0.0)).offset(0.0, -STRIP))
+            col().child(sidebar(s, &k, dark).h((window_h - FRAME).max(0.0)).offset(0.0, -STRIP))
         })
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
