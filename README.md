@@ -124,6 +124,24 @@ Building your own: pushes reach only APKs built with the Firebase project the re
 of. A fork with its own `google-services.json` deploys its own relay (`relay/README.md`) and its
 Hermes servers set `TALARIA_RELAY_URL` to it.
 
+## Releasing
+
+A release is one version for every platform, published as two GitHub releases on the same commit:
+`desktop-v<version>` (Windows and Linux files) and `android-v<version>` (the APK, marked latest).
+The in-app updates look for those tags. `release.sh` makes one from the MiniPC (CachyOS), which builds
+Linux itself and has the Windows PC build Windows and Android over SSH:
+
+```sh
+bash release.sh bump 0.4.13        # version + Android versionCode, committed and pushed
+bash release.sh build              # all five files into target/release/<version>/
+bash release.sh publish NEW.md     # tags, pushes them, creates both releases
+```
+
+`NEW.md` holds the "New in <version>" bullets, in words for people using the app. The script adds
+the standard install text around them. The PC needs to be on, with its checkout clean. Its sshd is
+key-only, accepts connections from the MiniPC alone, and runs Git Bash as its shell. The header of
+`release.sh` lists its settings.
+
 On Android the settings live in the app's private storage, and plain `http://` backends are
 allowed (`usesCleartextTraffic`). On a narrow screen the chat list and the chat take the whole
 screen in turn: open a chat from the list, and go back with the toolbar's back button or the
