@@ -56,18 +56,18 @@ cmd_build() {
   out="target/release/$v"; mkdir -p "$out"
 
   echo "==> Windows PC ($WIN_HOST): checkout $sha"
-  ssh -o BatchMode=yes -o ConnectTimeout=10 "$WIN_HOST" true \
+  ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$WIN_HOST" true \
     || die "can't reach $WIN_HOST over SSH (is the PC on and awake?)"
   # sshd's default shell there is Git Bash. The checkout must be clean (untracked files are fine)
   # and only ever fast-forwards.
-  ssh -o BatchMode=yes "$WIN_HOST" "set -e; cd '$WIN_REPO'
+  ssh -n -o BatchMode=yes "$WIN_HOST" "set -e; cd '$WIN_REPO'
     git diff --quiet HEAD -- || { echo 'PC checkout has uncommitted changes' >&2; exit 1; }
     git fetch -q origin; git merge --ff-only -q $sha
     [ \"\$(git rev-parse HEAD)\" = $sha ] || { echo 'PC checkout is not at $sha (local commits?)' >&2; exit 1; }"
 
   # Windows and Android run there while Linux builds here.
   echo "==> Windows and Android builds on the PC (log: $out/pc-build.log)"
-  ssh -o BatchMode=yes "$WIN_HOST" "set -e; cd '$WIN_REPO'; bash windows/build.sh; bash android/build.sh" \
+  ssh -n -o BatchMode=yes "$WIN_HOST" "set -e; cd '$WIN_REPO'; bash windows/build.sh; bash android/build.sh" \
     >"$out/pc-build.log" 2>&1 &
   local pc=$!
 
@@ -84,7 +84,7 @@ cmd_build() {
   scp -q -o BatchMode=yes "$WIN_HOST:/$WIN_REPO/target/android/talaria-arm64-v8a-release.apk" \
     "$out/talaria-$v-android-arm64.apk"
   # The PC keeps a versioned copy too, as its own builds always have.
-  ssh -o BatchMode=yes "$WIN_HOST" "cd '$WIN_REPO' && cp target/android/talaria-arm64-v8a-release.apk target/android/talaria-$v-android-arm64.apk"
+  ssh -n -o BatchMode=yes "$WIN_HOST" "cd '$WIN_REPO' && cp target/android/talaria-arm64-v8a-release.apk target/android/talaria-$v-android-arm64.apk"
   echo "==> Built $v at $(git log --oneline -1):"
   ls -l "$out" | grep talaria-
 }
