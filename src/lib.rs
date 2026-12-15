@@ -5,6 +5,7 @@
 
 #[cfg(target_os = "android")]
 mod android;
+mod cache;
 mod config;
 mod demo;
 mod hermes;
@@ -145,6 +146,8 @@ pub(crate) struct State {
     update: Update,
     /// The version whose card was closed with ×: it stays away until a newer one.
     update_hidden: Option<String>,
+    /// The local cache of chats (`cache.rs`); `None` keeps none (headless scenes and tests).
+    cache_file: Option<std::path::PathBuf>,
 }
 
 /// A short-lived note floating over the chat, where it shows on a phone too (the sidebar's
@@ -225,7 +228,34 @@ impl State {
         }
     }
 
+    /// Shows the cached chat list (and, with `reopen`, reopens the last chat on its cached
+    /// transcript) while the backend isn't there yet. A missing or foreign cache shows nothing.
+    fn load_cache(&mut self, reopen: bool) {
+        let (Some(path), Some(key)) = (self.cache_file.as_deref(), cache::key(&self.cfg)) else { return };
+        let Some(c) = cache::load(path, &key) else { return };
+        let selected = cache::apply(&mut self.h, c);
+        if reopen && let Some(id) = selected {
+            self.open(Some(id));
+        }
+        self.h.cache_dirty = false;
+    }
+
+    /// Writes the cache if the chat list, a transcript or the selection changed.
+    fn save_cache(&mut self) {
+        if !std::mem::take(&mut self.h.cache_dirty) {
+            return;
+        }
+        // Nothing listed and nothing cached: no news to write over the file with.
+        if self.h.sessions.is_empty() && !self.h.listed_once {
+            return;
+        }
+        if let (Some(path), Some(key)) = (self.cache_file.as_deref(), cache::key(&self.cfg)) {
+            cache::save(path, &cache::snapshot(&self.h, &key));
+        }
+    }
+
     fn save_form(&mut self) {
+        let old_key = cache::key(&self.cfg);
         let f = &self.form;
         self.cfg.url = config::normalize_url(&f.url.text);
         self.cfg.mode = if f.password_mode { "password" } else { "token" }.into();
@@ -236,6 +266,12 @@ impl State {
         self.cfg.access_id = if f.access { f.access_id.text.trim().to_owned() } else { String::new() };
         self.cfg.access_secret = if f.access { f.access_secret.text.trim().to_owned() } else { String::new() };
         config::save(&self.cfg);
+        // Another backend or account: its chats aren't this one's.
+        if cache::key(&self.cfg) != old_key
+            && let Some(path) = &self.cache_file
+        {
+            cache::clear(path);
+        }
         self.h.sessions.clear();
         self.h.chats.clear();
         self.h.selected = None;
@@ -243,6 +279,8 @@ impl State {
         self.h.cron = Default::default();
         self.page = Page::Chat;
         self.list_open = true;
+        self.h.cache_dirty = false;
+        self.load_cache(false);
         self.connect();
     }
 
@@ -410,6 +448,7 @@ impl State {
         self.page = Page::Chat;
         self.list_open = false;
         self.composer.focused = !read_first;
+        self.save_cache();
     }
 
     pub(crate) fn on_inbound(&mut self, ev: net::Inbound) -> bool {
@@ -440,6 +479,7 @@ impl State {
             // A task was created: close and clear the form.
             self.cron_form = CronForm { seen: self.h.cron.added, ..Default::default() };
         }
+        self.save_cache();
         changed
     }
 
@@ -3306,6 +3346,7 @@ fn new_state(net: Net, cfg: Config) -> State {
         popup_timer: None,
         update: Update::None,
         update_hidden: None,
+        cache_file: None,
     };
     s.h.select(None);
     s
@@ -3422,7 +3463,13 @@ pub fn run() {
         }
     });
     app.color_scheme(cfg.color_scheme())
-    .init(move || new_state(net, cfg))
+    .init(move || {
+        let mut s = new_state(net, cfg);
+        // The chats as they were last seen, until the backend answers.
+        s.cache_file = cache::path();
+        s.load_cache(true);
+        s
+    })
     .on_ready(move |_| handle.update(|s, _| s.connect()))
     // Native focus is the honest answer to "is the person looking at the app".
     .on_focus(|s: &mut State, focused: bool, _| s.window_focused = Some(focused))

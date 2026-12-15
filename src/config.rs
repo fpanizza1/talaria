@@ -65,13 +65,13 @@ pub fn normalize_url(raw: &str) -> String {
 pub const ANDROID_PACKAGE: &str = "app.talaria";
 
 #[cfg(target_os = "android")]
-fn path() -> Option<PathBuf> {
+pub(crate) fn path() -> Option<PathBuf> {
     // No `HOME` or `XDG_*` in an app process; the app's own internal storage is private to it.
     Some(PathBuf::from(format!("/data/data/{ANDROID_PACKAGE}/files/config.json")))
 }
 
 #[cfg(not(target_os = "android"))]
-fn path() -> Option<PathBuf> {
+pub(crate) fn path() -> Option<PathBuf> {
     let dir = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {

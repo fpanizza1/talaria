@@ -253,6 +253,9 @@ pub struct Chat {
     generation: Option<i64>,
     /// The session's revision there: `session.mutate` is fenced on it.
     revision: Option<i64>,
+    /// Its items came from the local cache (`cache.rs`), not from the backend: shown until a
+    /// resume replaces them, never as running.
+    pub cached: bool,
 }
 
 impl Item {
@@ -759,6 +762,9 @@ pub struct Hermes {
     pub prefill: Option<String>,
     /// An edited message that couldn't be sent, for the composer (unless a draft is there).
     pub unsent: Option<String>,
+    /// The chat list, a transcript or the selection changed in a way worth keeping in the local
+    /// cache: the UI writes it and clears this.
+    pub cache_dirty: bool,
     /// Every call sent, for tests to read.
     #[cfg(test)]
     pub sent: Vec<Value>,
@@ -839,6 +845,7 @@ impl Hermes {
             slash: Slash::default(),
             prefill: None,
             unsent: None,
+            cache_dirty: false,
             #[cfg(test)]
             sent: Vec::new(),
         }
@@ -901,6 +908,9 @@ impl Hermes {
     }
 
     pub fn select(&mut self, id: Option<String>) {
+        if self.selected != id {
+            self.cache_dirty = true;
+        }
         self.selected = id.clone();
         let Some(id) = id else {
             self.chats.entry(DRAFT.into()).or_default();
@@ -1745,6 +1755,13 @@ impl Hermes {
         self.activity.get(&r.id).copied().unwrap_or(r.started_at)
     }
 
+    /// A chat's last activity, as the local cache remembers it.
+    pub fn set_activity(&mut self, id: &str, t: f64) {
+        if t > 0.0 {
+            self.activity.insert(id.to_owned(), t);
+        }
+    }
+
     fn sort_sessions(&mut self) {
         let key = |r: &SessionRow| self.activity.get(&r.id).copied().unwrap_or(r.started_at);
         let mut rows = std::mem::take(&mut self.sessions);
@@ -2068,6 +2085,7 @@ impl Hermes {
                     }
                 }
                 self.sort_sessions();
+                self.cache_dirty = true;
                 if self.list_dirty {
                     self.list_dirty = false;
                     self.refresh_list();
@@ -2075,8 +2093,10 @@ impl Hermes {
             }
             Pending::Resume(id) => {
                 let rt = str_of(&r, "session_id");
+                self.cache_dirty = true;
                 let chat = self.chats.entry(id.clone()).or_default();
                 chat.loading = false;
+                chat.cached = false;
                 chat.items = r.get("messages").and_then(Value::as_array).map(|m| transcript(m)).unwrap_or_default();
                 chat.running = r.get("running").and_then(Value::as_bool).unwrap_or(false);
                 chat.generation = r.get("execution_generation").and_then(Value::as_i64);
@@ -2119,6 +2139,7 @@ impl Hermes {
                 self.sessions.retain(|s| s.id != stored);
                 self.sessions.insert(0, SessionRow { id: stored.clone(), title: String::new(), preview: first, source: "gui".into(), started_at: now(), message_count: 0 });
                 self.activity.insert(stored.clone(), now());
+                self.cache_dirty = true;
                 if self.selected.is_none() {
                     self.selected = Some(stored.clone());
                 }
@@ -2936,6 +2957,7 @@ impl Hermes {
             self.bump(&key);
         }
         if kind == "message.complete" {
+            self.cache_dirty = true;
             // A turn may have just installed the talaria plugin (Settings' setup prompt): Hermes
             // loads it without a restart, so try again rather than wait for the next connect.
             self.retry_push();
