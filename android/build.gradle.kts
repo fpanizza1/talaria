@@ -32,8 +32,8 @@ android {
         applicationId = "app.talaria"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.4.12"
+        versionCode = 16
+        versionName = "0.4.13"
     }
     sourceSets["main"].apply {
         manifest.srcFile("AndroidManifest.xml")
