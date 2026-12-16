@@ -10,7 +10,7 @@ use crate::State;
 use crate::net::Inbound;
 
 pub const SCENES: &[(&str, fn(&mut State))] =
-    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("market", market), ("progress", progress), ("attach", attach), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash), ("update", update), ("updating", updating)];
+    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("market", market), ("progress", progress), ("attach", attach), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash), ("update", update), ("updating", updating), ("hermes-update", hermes_update), ("hermes-updating", hermes_updating)];
 
 fn feed(s: &mut State, v: Value) { s.h.on_inbound(Inbound::Frame(v)); }
 
@@ -20,7 +20,7 @@ fn event(s: &mut State, kind: &str, sid: &str, payload: Value) {
 
 fn connected(s: &mut State) {
     s.cfg.url = "http://homelab.lan:9120".into();
-    // Sends client.capabilities (1), session.list (2), the activity listing (3) and model.options (4).
+    // Sends client.capabilities (1), session.list (2), the activity listing (3), model.options (4) and hermes update check (5).
     s.h.on_inbound(Inbound::Connected);
     let rows = [
         ("s1", "Refactor the backup script", "can you clean up backup.sh", "cli"),
@@ -363,6 +363,36 @@ fn updating(s: &mut State) {
 
 fn release() -> crate::update::Release {
     crate::update::Release { version: "0.5.0".into(), page: "https://github.com/fpanizza1/talaria/releases".into(), asset: None }
+}
+
+/// A newer Hermes release is out on the connected backend: the sidebar's Hermes update card.
+fn hermes_update(s: &mut State) {
+    demo(s);
+    s.h.hermes_update = crate::hermes::HermesUpdate::Available(hermes_release());
+}
+
+/// Hermes is installing its update on the backend.
+fn hermes_updating(s: &mut State) {
+    demo(s);
+    s.h.hermes_update = crate::hermes::HermesUpdate::Updating {
+        release: hermes_release(),
+        action_id: Some("demo-act".into()),
+        detail: "Installing update…".into(),
+    };
+}
+
+fn hermes_release() -> crate::hermes::HermesRelease {
+    crate::hermes::HermesRelease {
+        key: "1.0.3".into(),
+        current: "1.0.2".into(),
+        target: Some("1.0.3".into()),
+        behind: Some(4),
+        channel: Some("stable".into()),
+        branch: None,
+        can_apply: true,
+        command: "hermes update".into(),
+        message: None,
+    }
 }
 
 /// Slash commands: two that ran (one printed, one failed) and the completions for `/mo`.
@@ -1335,5 +1365,147 @@ mod tests {
         answer(&mut rt, sent[1].0, json!({"sessions": [{"id": "old", "title": "Old", "message_count": 1}]}));
         assert_eq!(rt.state.h.sessions.len(), 1);
         assert_eq!(rt.state.h.sent.len(), from + 2);
+    }
+
+    #[test]
+    fn hermes_update_check_shows_card_and_dismisses() {
+        let mut rt = desktop(connected);
+        // Request 5 is the GET /api/hermes/update/check issued on connect.
+        http(&mut rt, 5, json!({
+            "install_method": "git",
+            "current_version": "1.0.2",
+            "source_version": "1.0.3",
+            "behind": 4,
+            "channel": "stable",
+            "update_available": true,
+            "can_apply": true,
+            "update_command": "hermes update",
+            "message": null
+        }));
+        assert!(rt.find("hermes-update").is_some(), "Hermes update card is shown");
+        let r = rt.state.h.hermes_update.release().expect("release stored");
+        assert_eq!(r.detail(), "Hermes 1.0.3 · running 1.0.2");
+        assert_eq!(r.page(), crate::hermes::HERMES_RELEASES_URL);
+
+        // Dismissing hides this version until a newer one arrives.
+        rt.update(|s, _| s.hermes_update_hidden = Some("1.0.3".into()));
+        settle(&mut rt);
+        assert!(rt.find("hermes-update").is_none(), "dismissed version stays hidden");
+
+        rt.update(|s, _| s.h.check_hermes_update());
+        let id = rt.state.h.last_id();
+        http(&mut rt, id, json!({
+            "current_version": "1.0.2",
+            "source_version": "1.0.4",
+            "behind": 7,
+            "update_available": true,
+            "can_apply": true,
+            "update_command": "hermes update"
+        }));
+        assert!(rt.find("hermes-update").is_some(), "a newer version reappears");
+
+        // A rollback (current build newer than configured release) is not offered as an update.
+        rt.update(|s, _| s.h.check_hermes_update());
+        let id = rt.state.h.last_id();
+        http(&mut rt, id, json!({
+            "current_version": "1.1.0",
+            "source_version": "1.0.4",
+            "behind": -1,
+            "rollback_to": "1.0.4",
+            "update_available": true,
+            "can_apply": true
+        }));
+        assert!(rt.find("hermes-update").is_none());
+        assert_eq!(rt.state.h.hermes_update, crate::hermes::HermesUpdate::None);
+    }
+
+    #[test]
+    fn hermes_update_branch_commits_and_non_applyable() {
+        let mut rt = desktop(connected);
+        http(&mut rt, 5, json!({
+            "install_method": "docker",
+            "current_version": "1.0.2",
+            "source_version": null,
+            "branch": "main",
+            "behind": 3,
+            "update_available": true,
+            "can_apply": false,
+            "update_command": "docker pull nousresearch/hermes-agent:latest",
+            "commits": [{"sha": "abc1234", "summary": "fix", "author": "a", "at": 1}]
+        }));
+        let r = rt.state.h.hermes_update.release().expect("release stored");
+        assert_eq!(r.key, "abc1234");
+        assert_eq!(r.detail(), "3 new commits · running 1.0.2\nRun: docker pull nousresearch/hermes-agent:latest");
+        assert_eq!(r.page(), "https://github.com/NousResearch/hermes-agent/commits/main");
+        assert!(rt.find("hermes-update").is_some());
+    }
+
+    #[test]
+    fn hermes_update_applies_across_restart_and_reads_receipt() {
+        let mut rt = desktop(connected);
+        http(&mut rt, 5, json!({
+            "current_version": "1.0.2",
+            "source_version": "1.0.3",
+            "behind": 2,
+            "update_available": true,
+            "can_apply": true,
+            "update_command": "hermes update"
+        }));
+
+        rt.update(|s, _| s.h.start_hermes_update());
+        assert!(rt.state.h.hermes_update.busy());
+        let start = rt.state.h.last_id();
+        http(&mut rt, start, json!({"ok": true, "pid": 99, "name": "hermes-update", "action_id": "act-1"}));
+        let poll1 = rt.state.h.last_id();
+        assert!(poll1 > start);
+        http(&mut rt, poll1, json!({"running": true, "waiting_for_idle": true, "lines": []}));
+        assert!(matches!(&rt.state.h.hermes_update, crate::hermes::HermesUpdate::Updating { detail, .. } if detail == "Waiting for active work…"));
+
+        // Hermes restarts itself mid-update: socket drops and reconnects.
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Disconnected { reason: "eof".into(), retry_in: Some(std::time::Duration::from_secs(1)) });
+        });
+        assert!(matches!(&rt.state.h.hermes_update, crate::hermes::HermesUpdate::Updating { detail, .. } if detail == "Restarting Hermes…"));
+
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Connected);
+        });
+        assert!(rt.state.h.hermes_update.busy(), "still updating on reconnect");
+        let poll_after = rt.state.h.last_id();
+        http(&mut rt, poll_after, json!({
+            "running": false,
+            "exit_code": 0,
+            "receipt": {"action_id": "act-1", "outcome": "success", "post_version": "1.0.3"}
+        }));
+        assert_eq!(rt.state.h.hermes_update, crate::hermes::HermesUpdate::None);
+        assert!(rt.find("hermes-update").is_none());
+        let p = rt.state.popup.as_ref().expect("completion popup");
+        assert_eq!(p.title, "Hermes updated");
+        assert_eq!(p.detail, "Now on Hermes 1.0.3.");
+    }
+
+    #[test]
+    fn hermes_update_failure_shows_error() {
+        let mut rt = desktop(connected);
+        http(&mut rt, 5, json!({
+            "current_version": "1.0.2",
+            "source_version": "1.0.3",
+            "update_available": true,
+            "can_apply": true
+        }));
+        rt.update(|s, _| s.h.start_hermes_update());
+        let start = rt.state.h.last_id();
+        http(&mut rt, start, json!({"ok": false, "error": "commit-build", "message": "Managed externally"}));
+        assert!(matches!(&rt.state.h.hermes_update, crate::hermes::HermesUpdate::Failed(_, e) if e == "Managed externally"));
+        assert!(rt.find("hermes-update").is_some());
+    }
+
+    #[test]
+    fn hermes_update_and_talaria_update_both_display() {
+        let mut rt = desktop(update);
+        rt.update(|s, _| s.h.hermes_update = crate::hermes::HermesUpdate::Available(hermes_release()));
+        settle(&mut rt);
+        assert!(rt.find("update").is_some(), "Talaria update card on screen");
+        assert!(rt.find("hermes-update").is_some(), "Hermes update card on screen");
     }
 }

@@ -21,7 +21,7 @@ use rune_kit::shell::{PaneState, RowStatus, Sidebar, SidebarHeader, SidebarRow, 
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MenuItem, SegmentedControl, Switch, TextArea, TextInput, context_menu};
 
 use config::Config;
-use hermes::{Chat, Conn, Hermes, Item, channel_label};
+use hermes::{Chat, Conn, Hermes, HermesUpdate, Item, channel_label};
 use net::Net;
 use update::Update;
 
@@ -146,6 +146,8 @@ pub(crate) struct State {
     update: Update,
     /// The version whose card was closed with ×: it stays away until a newer one.
     update_hidden: Option<String>,
+    /// The Hermes update key whose card was closed with ×: it stays away until a newer one.
+    hermes_update_hidden: Option<String>,
     /// The local cache of chats (`cache.rs`); `None` keeps none (headless scenes and tests).
     cache_file: Option<std::path::PathBuf>,
 }
@@ -277,6 +279,8 @@ impl State {
         self.h.selected = None;
         self.h.listed_once = false;
         self.h.cron = Default::default();
+        self.h.hermes_update = HermesUpdate::None;
+        self.hermes_update_hidden = None;
         self.page = Page::Chat;
         self.list_open = true;
         self.h.cache_dirty = false;
@@ -455,7 +459,7 @@ impl State {
         let changed = self.h.on_inbound(ev);
         if let Some((title, detail, error)) = self.h.flash.take() {
             self.popups += 1;
-            let icon = match (error, std::mem::take(&mut self.h.flash_market)) {
+            let icon = match (error, std::mem::take(&mut self.h.flash_check)) {
                 (true, _) => &rune_kit::glyphs::WARNING,
                 (false, true) => &rune_kit::glyphs::CIRCLE_CHECK,
                 (false, false) => &FORK,
@@ -920,6 +924,9 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
     if let Some(u) = update_card(s, k) {
         sb = sb.footer(u);
     }
+    if let Some(u) = hermes_update_card(s, k) {
+        sb = sb.footer(u);
+    }
     sb = sb.footer(footer);
     if list.is_empty() {
         let note = match (&s.h.conn, s.h.listed_once) {
@@ -1071,6 +1078,90 @@ fn update_card(s: &State, k: &Kit) -> Option<El> {
                         .build(k),
                 ),
         );
+    }
+    Some(card)
+}
+
+/// Above the connection footer while the connected Hermes backend has a newer release out.
+fn hermes_update_card(s: &State, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let r = s.h.hermes_update.release()?;
+    if matches!(s.h.hermes_update, HermesUpdate::Available(_)) && s.hermes_update_hidden.as_deref() == Some(r.key.as_str()) {
+        return None;
+    }
+    let (title, detail, error) = match &s.h.hermes_update {
+        HermesUpdate::Updating { detail, .. } => ("Updating Hermes…".to_owned(), detail.clone(), false),
+        HermesUpdate::Failed(_, e) => ("Hermes update failed".to_owned(), e.clone(), true),
+        HermesUpdate::Available(r) => ("Hermes update".to_owned(), r.detail(), false),
+        HermesUpdate::None => return None,
+    };
+    let mut head = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(el().size(8.0, 8.0).radius(4.0).fill(if error { c.danger.icon } else { c.info.icon }))
+        .child(text(title).font(k.ty.small_medium).color(c.text_base).shrink().grow(1.0));
+    if !s.h.hermes_update.busy() {
+        let key = r.key.clone();
+        head = head.child(
+            Button::new("×")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Not now")
+                .on_press(move |s: &mut State| {
+                    s.hermes_update_hidden = Some(key.clone());
+                    if matches!(s.h.hermes_update, HermesUpdate::Failed(..)) {
+                        s.h.hermes_update = HermesUpdate::Available(s.h.hermes_update.release().cloned().unwrap());
+                    }
+                })
+                .build(k),
+        );
+    }
+    let mut card = col()
+        .key("hermes-update")
+        .w_full()
+        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(if error { c.danger.bg } else { c.layer_02 })
+        .child(head)
+        .child(text(detail).font(k.ty.small).color(if error { c.danger.fg } else { c.text_muted }).wrap().w_full());
+    if !s.h.hermes_update.busy() {
+        let page = r.page();
+        let mut actions = row().gap(6.0);
+        if r.can_apply {
+            let label = if matches!(s.h.hermes_update, HermesUpdate::Failed(..)) { "Try again" } else { "Update" };
+            actions = actions.child(
+                Button::new(label)
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.h.start_hermes_update())
+                    .build(k),
+            );
+        } else if !r.command.is_empty() {
+            let cmd = r.command.clone();
+            actions = actions.child(
+                Button::new("Copy command")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        tx.copy(cmd.clone());
+                        s.h.toast("Copied update command", false);
+                    })
+                    .build(k),
+            );
+        }
+        actions = actions.child(
+            Button::new("What's new")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |_: &mut State, tx: &mut Tx| {
+                    let _ = tx.open_url(&page);
+                })
+                .build(k),
+        );
+        card = card.child(actions);
     }
     Some(card)
 }
@@ -3346,6 +3437,7 @@ fn new_state(net: Net, cfg: Config) -> State {
         popup_timer: None,
         update: Update::None,
         update_hidden: None,
+        hermes_update_hidden: None,
         cache_file: None,
     };
     s.h.select(None);
@@ -3405,12 +3497,17 @@ pub fn run() {
         move || {
             update::cleanup();
             std::thread::sleep(std::time::Duration::from_secs(3));
+            let mut first = true;
             loop {
                 match update::check() {
                     Ok(Some(r)) => handle.update(move |s: &mut State, _| s.found_update(r)),
                     Ok(None) => {}
                     Err(e) => eprintln!("talaria: update check: {e}"),
                 }
+                if !first {
+                    handle.update(|s: &mut State, _| s.h.check_hermes_update());
+                }
+                first = false;
                 std::thread::sleep(update::EVERY);
             }
         }

@@ -537,6 +537,12 @@ enum Pending {
     SubagentAct { what: &'static str },
     /// `POST /api/plugins/talaria/register`.
     PushRegister,
+    /// `GET /api/hermes/update/check`.
+    HermesUpdateCheck,
+    /// `POST /api/hermes/update`.
+    HermesUpdateStart,
+    /// `GET /api/actions/hermes-update/status`, and how many polls it has had.
+    HermesUpdatePoll { polls: u32 },
     /// `complete.slash` for this composer text.
     SlashComplete(String),
     /// `slash.exec` (or `command.dispatch`, `dispatch`) of a command in a chat.
@@ -749,13 +755,17 @@ pub struct Hermes {
     pub forking: bool,
     /// A popup to show over the chat: title, detail, whether it is an error (a fork's outcome).
     pub flash: Option<(String, String, bool)>,
-    /// The popup is about a skill from the marketplace (not a fork), for its icon.
-    pub flash_market: bool,
+    /// The popup is a completion notice (a skill install or Hermes update, not a fork), for its icon.
+    pub flash_check: bool,
     /// This install's push registration (Android), sent to the backend's talaria plugin on every
     /// connect so Hermes can notify this phone.
     push: Option<PushRegistration>,
     /// Whether that registration reached the backend's talaria plugin.
     pub push_state: PushState,
+    /// A newer Hermes release on the connected backend, and how far updating it got.
+    pub hermes_update: HermesUpdate,
+    /// A `GET /api/hermes/update/check` is on the wire.
+    hermes_update_checking: bool,
     /// The slash completions for the composer.
     pub slash: Slash,
     /// Text a command asked to put in the composer (`prefill`), for the UI to take.
@@ -802,6 +812,102 @@ pub struct PushRegistration {
     pub name: String,
 }
 
+pub const HERMES_RELEASES_URL: &str = "https://github.com/NousResearch/hermes-agent/releases";
+
+/// A newer Hermes version or upstream commits reported by `GET /api/hermes/update/check`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HermesRelease {
+    /// Dismiss key identifying this offered update (`source_version`, newest commit sha, or behind count).
+    pub key: String,
+    /// Running version on the backend (e.g. `"1.0.2"`), if reported.
+    pub current: String,
+    /// Target version on a release channel (e.g. `"1.0.3"`), if reported.
+    pub target: Option<String>,
+    /// Commits behind upstream (`> 0` known count, `-1` unknown count).
+    pub behind: Option<i64>,
+    /// Release channel or branch name (e.g. `"stable"`, `"main"`).
+    pub channel: Option<String>,
+    /// Tracked git branch, when not pinned to a release version.
+    pub branch: Option<String>,
+    /// Whether `POST /api/hermes/update` can update this backend in place (git install).
+    pub can_apply: bool,
+    /// Command to update manually when `can_apply` is false.
+    pub command: String,
+    /// Server-supplied note, when present.
+    pub message: Option<String>,
+}
+
+impl HermesRelease {
+    /// Release notes or branch commit log on GitHub.
+    pub fn page(&self) -> String {
+        if self.target.is_none()
+            && let Some(branch) = &self.branch
+        {
+            return format!("https://github.com/NousResearch/hermes-agent/commits/{branch}");
+        }
+        HERMES_RELEASES_URL.to_owned()
+    }
+
+    /// Plain summary for the sidebar update card.
+    pub fn detail(&self) -> String {
+        let current = self.current.trim().trim_start_matches('v');
+        let base = if let Some(target) = self.target.as_deref().map(|s| s.trim().trim_start_matches('v')).filter(|s| !s.is_empty()) {
+            if !current.is_empty() && current != target {
+                format!("Hermes {target} · running {current}")
+            } else {
+                format!("Hermes {target}")
+            }
+        } else {
+            let commits = match self.behind {
+                Some(1) => "1 new commit".to_owned(),
+                Some(n) if n > 1 => format!("{n} new commits"),
+                _ => "Newer build available".to_owned(),
+            };
+            if !current.is_empty() {
+                format!("{commits} · running {current}")
+            } else {
+                commits
+            }
+        };
+        if !self.can_apply {
+            if !self.command.is_empty() {
+                return format!("{base}\nRun: {}", self.command);
+            }
+            if let Some(msg) = &self.message {
+                return format!("{base}\n{msg}");
+            }
+        }
+        base
+    }
+}
+
+/// Where the sidebar's Hermes update card is at.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum HermesUpdate {
+    #[default]
+    None,
+    Available(HermesRelease),
+    Updating {
+        release: HermesRelease,
+        action_id: Option<String>,
+        detail: String,
+    },
+    Failed(HermesRelease, String),
+}
+
+impl HermesUpdate {
+    pub fn release(&self) -> Option<&HermesRelease> {
+        match self {
+            HermesUpdate::None => None,
+            HermesUpdate::Available(r) | HermesUpdate::Updating { release: r, .. } | HermesUpdate::Failed(r, _) => Some(r),
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        matches!(self, HermesUpdate::Updating { .. })
+    }
+}
+
 impl Hermes {
     pub fn new(net: Net) -> Hermes {
         Hermes {
@@ -839,9 +945,11 @@ impl Hermes {
             open_request: None,
             forking: false,
             flash: None,
-            flash_market: false,
+            flash_check: false,
             push: None,
             push_state: PushState::Unknown,
+            hermes_update: HermesUpdate::None,
+            hermes_update_checking: false,
             slash: Slash::default(),
             prefill: None,
             unsent: None,
@@ -1571,6 +1679,200 @@ impl Hermes {
     /// Whether this install can get pushes at all (Android, with an FCM token).
     pub fn can_push(&self) -> bool { self.push.is_some() }
 
+    /// Checks whether a newer Hermes release is available (`GET /api/hermes/update/check`).
+    /// Backends that don't expose this endpoint answer 404 and stay silent.
+    pub fn check_hermes_update(&mut self) {
+        if self.conn != Conn::Connected || self.hermes_update.busy() || self.hermes_update_checking {
+            return;
+        }
+        self.hermes_update_checking = true;
+        self.http("GET", "/api/hermes/update/check".into(), None, Pending::HermesUpdateCheck, None);
+    }
+
+    /// Triggers an in-place update on the connected Hermes backend (`POST /api/hermes/update`)
+    /// and polls `/api/actions/hermes-update/status` until it finishes (across restarts).
+    pub fn start_hermes_update(&mut self) {
+        if self.conn != Conn::Connected || self.hermes_update.busy() {
+            return;
+        }
+        let Some(release) = self.hermes_update.release().cloned() else { return };
+        if !release.can_apply {
+            return;
+        }
+        self.hermes_update = HermesUpdate::Updating { release, action_id: None, detail: "Starting update…".into() };
+        self.http("POST", "/api/hermes/update".into(), Some(json!({})), Pending::HermesUpdateStart, None);
+    }
+
+    fn hermes_update_poll(&mut self, polls: u32) {
+        let action_id = match &self.hermes_update {
+            HermesUpdate::Updating { action_id, .. } => action_id.clone(),
+            _ => return,
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let path = match action_id {
+            Some(aid) => format!(
+                "/api/actions/hermes-update/status?lines=20&action_id={}",
+                url::form_urlencoded::byte_serialize(aid.as_bytes()).collect::<String>()
+            ),
+            None => "/api/actions/hermes-update/status?lines=20".into(),
+        };
+        self.pending.insert(id, Pending::HermesUpdatePoll { polls });
+        let wait = if polls < 5 { 1000 } else { 2000 };
+        self.net.http_after(id, "GET", path, std::time::Duration::from_millis(wait));
+    }
+
+    fn on_hermes_update_check(&mut self, r: Value) {
+        self.hermes_update_checking = false;
+        if self.hermes_update.busy() {
+            return;
+        }
+        let available = r.get("update_available").and_then(Value::as_bool) == Some(true);
+        let is_rollback = !str_of(&r, "rollback_to").is_empty();
+        if !available || is_rollback {
+            self.hermes_update = HermesUpdate::None;
+            return;
+        }
+        let current = str_of(&r, "current_version");
+        let target = non_empty(str_of(&r, "source_version"));
+        let behind = r.get("behind").and_then(Value::as_i64);
+        let channel = non_empty(str_of(&r, "channel"));
+        let branch = non_empty(str_of(&r, "branch"));
+        let can_apply = r.get("can_apply").and_then(Value::as_bool).unwrap_or(false);
+        let command = str_of(&r, "update_command");
+        let message = non_empty(str_of(&r, "message"));
+        let latest_sha = r
+            .get("commits")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .map(|c| str_of(c, "sha"))
+            .filter(|s| !s.is_empty());
+        let key = target
+            .clone()
+            .or(latest_sha)
+            .unwrap_or_else(|| format!("{current}@{}", behind.unwrap_or(-1)));
+        let release = HermesRelease { key, current, target, behind, channel, branch, can_apply, command, message };
+        if self.hermes_update.release().is_none_or(|old| old.key != release.key || matches!(self.hermes_update, HermesUpdate::Available(_))) {
+            self.hermes_update = HermesUpdate::Available(release);
+        }
+    }
+
+    fn on_hermes_update_status(&mut self, r: Value, polls: u32) {
+        let HermesUpdate::Updating { release, action_id, .. } = &self.hermes_update else { return };
+        let (release, mut action_id) = (release.clone(), action_id.clone());
+        if action_id.is_none() {
+            action_id = non_empty(str_of(&r, "action_id"));
+        }
+        if r.get("running").and_then(Value::as_bool) == Some(true) {
+            let detail = if r.get("cancelling").and_then(Value::as_bool) == Some(true) {
+                "Cancelling…"
+            } else if r.get("waiting_for_idle").and_then(Value::as_bool) == Some(true) {
+                "Waiting for active work…"
+            } else {
+                "Installing update…"
+            };
+            if polls < 300 {
+                self.hermes_update = HermesUpdate::Updating { release, action_id, detail: detail.into() };
+                self.hermes_update_poll(polls + 1);
+            } else {
+                self.hermes_update = HermesUpdate::Failed(release, "The update is still running on the backend".into());
+            }
+            return;
+        }
+        // Durable receipt survives a Hermes server restart mid-update.
+        let receipt = r.get("receipt").filter(|rec| {
+            rec.is_object()
+                && match (action_id.as_deref(), rec.get("action_id").and_then(Value::as_str).filter(|s| !s.is_empty())) {
+                    (Some(want), Some(got)) => want == got,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+        });
+        if let Some(rec) = receipt {
+            match rec.get("outcome").and_then(Value::as_str).unwrap_or("") {
+                "running" => {
+                    if polls < 300 {
+                        self.hermes_update = HermesUpdate::Updating { release, action_id, detail: "Restarting Hermes…".into() };
+                        self.hermes_update_poll(polls + 1);
+                    } else {
+                        self.hermes_update = HermesUpdate::Failed(release, "The update is still running on the backend".into());
+                    }
+                    return;
+                }
+                "success" => {
+                    let version = non_empty(str_of(rec, "post_version")).or(release.target);
+                    self.hermes_update_succeeded(version);
+                    return;
+                }
+                "cancelled" => {
+                    self.hermes_update = HermesUpdate::Available(release);
+                    return;
+                }
+                outcome @ ("partial" | "failed" | "refused") => {
+                    let why = rec
+                        .get("user_action")
+                        .and_then(|u| u.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            rec.get("followups")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.first())
+                                .and_then(|f| f.get("reason"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| last_action_line(&r))
+                        .unwrap_or_else(|| format!("Update {outcome}"));
+                    self.hermes_update = HermesUpdate::Failed(release, why);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if r.get("cancelled").and_then(Value::as_bool) == Some(true) {
+            self.hermes_update = HermesUpdate::Available(release);
+            return;
+        }
+        match r.get("exit_code").and_then(Value::as_i64) {
+            Some(0) => self.hermes_update_succeeded(release.target),
+            Some(code) => {
+                let why = last_action_line(&r).unwrap_or_else(|| format!("exit code {code}"));
+                self.hermes_update = HermesUpdate::Failed(release, why);
+            }
+            None if polls < 20 => {
+                // After a restart, the detached updater may still be writing its receipt.
+                self.hermes_update = HermesUpdate::Updating { release, action_id, detail: "Restarting Hermes…".into() };
+                self.hermes_update_poll(polls + 1);
+            }
+            None => {
+                self.hermes_update = HermesUpdate::Available(release);
+                self.check_hermes_update();
+            }
+        }
+    }
+
+    fn hermes_update_succeeded(&mut self, version: Option<String>) {
+        let detail = match version.as_deref().map(|s| s.trim().trim_start_matches('v')).filter(|s| !s.is_empty()) {
+            Some(v) => format!("Now on Hermes {v}."),
+            None => "Hermes is up to date.".into(),
+        };
+        self.hermes_update = HermesUpdate::None;
+        self.flash_check = true;
+        self.flash = Some(("Hermes updated".into(), detail, false));
+        self.check_hermes_update();
+    }
+
+    fn hermes_update_failed(&mut self, msg: String) {
+        if let Some(release) = self.hermes_update.release().cloned() {
+            self.hermes_update = HermesUpdate::Failed(release, msg);
+        }
+    }
+
     fn http(&mut self, method: &'static str, path: String, body: Option<Value>, why: Pending, debounce: Option<std::time::Duration>) {
         let id = self.next_id;
         self.next_id += 1;
@@ -1724,7 +2026,7 @@ impl Hermes {
         let Some(i) = self.market.jobs.iter().position(|j| j.ident == ident) else { return };
         let job = self.market.jobs.remove(i);
         // A popup, not the sidebar's banner: it shows over the page on a phone too.
-        self.flash_market = true;
+        self.flash_check = true;
         self.flash = Some(match error {
             Some(e) => (format!("Couldn't {} {}", if job.install { "install" } else { "uninstall" }, job.name), e, true),
             None if job.install => (format!("Installed {}", job.name), "Hermes offers it in new chats.".into(), false),
@@ -1926,6 +2228,12 @@ impl Hermes {
                 self.load_activity(0);
                 self.models.loading = false;
                 self.load_models();
+                self.hermes_update_checking = false;
+                if self.hermes_update.busy() {
+                    self.hermes_update_poll(0);
+                } else {
+                    self.check_hermes_update();
+                }
                 if creating {
                     // The new chat's first message still waits for it.
                     if let Some(chat) = self.chats.get_mut(DRAFT).filter(|c| !c.queued.is_empty()) {
@@ -1953,6 +2261,16 @@ impl Hermes {
                 }
             }
             Inbound::Disconnected { reason, retry_in } => {
+                self.hermes_update_checking = false;
+                if self.hermes_update.busy() {
+                    if retry_in.is_some() {
+                        if let HermesUpdate::Updating { detail, .. } = &mut self.hermes_update {
+                            *detail = "Restarting Hermes…".into();
+                        }
+                    } else {
+                        self.hermes_update_failed(reason.clone());
+                    }
+                }
                 self.conn = match retry_in {
                     Some(_) => Conn::Connecting { attempt: 0, last_error: Some(reason) },
                     None => Conn::Failed(reason),
@@ -2472,6 +2790,22 @@ impl Hermes {
                 self.command_done(&chat, &command, out, false);
             }
             Pending::PushRegister => self.push_state = PushState::On,
+            Pending::HermesUpdateCheck => self.on_hermes_update_check(r),
+            Pending::HermesUpdateStart => {
+                if r.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if let HermesUpdate::Updating { action_id, detail, .. } = &mut self.hermes_update {
+                        *action_id = non_empty(str_of(&r, "action_id"));
+                        *detail = "Installing update…".into();
+                    }
+                    self.hermes_update_poll(0);
+                } else {
+                    let msg = non_empty(str_of(&r, "message"))
+                        .or_else(|| non_empty(str_of(&r, "error")))
+                        .unwrap_or_else(|| "Hermes refused the update".into());
+                    self.hermes_update_failed(msg);
+                }
+            }
+            Pending::HermesUpdatePoll { polls } => self.on_hermes_update_status(r, polls),
             Pending::SlashComplete(text) => {
                 if text != self.slash.want {
                     return; // the composer moved on
@@ -2642,6 +2976,24 @@ impl Hermes {
             }
             Pending::PushRegister => {
                 self.push_state = if msg.starts_with("HTTP 404") { PushState::NoPlugin } else { PushState::Failed(msg) };
+            }
+            Pending::HermesUpdateCheck => {
+                self.hermes_update_checking = false;
+            }
+            Pending::HermesUpdateStart => self.hermes_update_failed(msg),
+            // A dropped poll is expected while Hermes restarts itself: keep polling while
+            // connected, or wait for `Inbound::Connected` to resume once the socket is back.
+            Pending::HermesUpdatePoll { polls } => {
+                if let HermesUpdate::Updating { detail, .. } = &mut self.hermes_update {
+                    *detail = "Restarting Hermes…".into();
+                    if self.conn == Conn::Connected {
+                        if polls < 300 {
+                            self.hermes_update_poll(polls + 2);
+                        } else {
+                            self.hermes_update_failed(msg);
+                        }
+                    }
+                }
             }
             Pending::Stop => self.toast(format!("Couldn't stop the reply: {msg}"), true),
             Pending::Ignore => {}
@@ -3173,4 +3525,20 @@ fn model_of(info: Option<&Value>) -> Option<(String, String)> {
     let info = info?;
     let model = str_of(info, "model");
     (!model.is_empty()).then(|| (str_of(info, "provider"), model))
+}
+
+fn non_empty(s: String) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
+fn last_action_line(r: &Value) -> Option<String> {
+    r.get("lines")
+        .and_then(Value::as_array)?
+        .iter()
+        .rev()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_owned)
 }
