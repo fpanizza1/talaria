@@ -513,6 +513,8 @@ enum Pending {
     StopWork { chat: String, command: String, replying: bool },
     /// A page of `/api/sessions`, for each chat's last activity time.
     Activity(usize),
+    /// A page of `/api/sessions?archived=only`, for the sidebar's Archive folder.
+    ArchivedList(usize),
     CronList,
     CronAct(String),
     CronAdd,
@@ -709,6 +711,10 @@ pub struct Hermes {
     pub conn: Conn,
     /// Most recent first, as the backend orders them (by last activity).
     pub sessions: Vec<SessionRow>,
+    /// Archived chats, most recent first, loaded from `/api/sessions?archived=only`.
+    pub archived_sessions: Vec<SessionRow>,
+    pub archived_loaded: bool,
+    pub archived_loading: bool,
     /// Each chat's last real activity (Unix seconds): its last message, or a turn seen here.
     activity: HashMap<String, f64>,
     /// Message counts at the last listing, to notice chats that got new messages.
@@ -916,6 +922,9 @@ impl Hermes {
             pending: HashMap::new(),
             conn: Conn::Idle,
             sessions: Vec::new(),
+            archived_sessions: Vec::new(),
+            archived_loaded: false,
+            archived_loading: false,
             activity: HashMap::new(),
             seen_counts: HashMap::new(),
             listed_once: false,
@@ -991,7 +1000,27 @@ impl Hermes {
 
     pub fn current(&self) -> Option<&Chat> { self.chats.get(self.selected.as_deref().unwrap_or(DRAFT)) }
 
-    pub fn row(&self, id: &str) -> Option<&SessionRow> { self.sessions.iter().find(|r| r.id == id) }
+    pub fn row(&self, id: &str) -> Option<&SessionRow> {
+        self.sessions.iter().find(|r| r.id == id).or_else(|| self.archived_sessions.iter().find(|r| r.id == id))
+    }
+
+    pub fn is_archived(&self, id: &str) -> bool {
+        self.archived_sessions.iter().any(|r| r.id == id)
+    }
+
+    /// Loads archived chats from `/api/sessions?archived=only` (100 per page, up to 300).
+    pub fn refresh_archived(&mut self) {
+        if self.conn != Conn::Connected || self.archived_loading {
+            return;
+        }
+        self.archived_loading = true;
+        self.load_archived(0);
+    }
+
+    fn load_archived(&mut self, offset: usize) {
+        let path = format!("/api/sessions?archived=only&limit=100&offset={offset}&order=recent");
+        self.http("GET", path, None, Pending::ArchivedList(offset), None);
+    }
 
     // ---------------------------------------------------------------- user actions
 
@@ -1596,7 +1625,7 @@ impl Hermes {
         if title.is_empty() || self.row(id).is_some_and(|r| r.title == title) {
             return;
         }
-        if let Some(row) = self.sessions.iter_mut().find(|r| r.id == id) {
+        if let Some(row) = self.sessions.iter_mut().find(|r| r.id == id).or_else(|| self.archived_sessions.iter_mut().find(|r| r.id == id)) {
             row.title = title.clone();
         }
         let rt = self.chats.get(id).and_then(|c| c.runtime_id.clone()).or_else(|| self.title_runtime.get(id).cloned());
@@ -1618,14 +1647,31 @@ impl Hermes {
     pub fn set_archived(&mut self, id: &str, archived: bool) {
         self.call("session.archive", json!({"session_id": id, "archived": archived}), Pending::Archive { archived });
         if archived {
-            let title = self.row(id).map(|r| r.display_title().to_owned()).unwrap_or_default();
-            self.sessions.retain(|r| r.id != id);
+            let moved = self.sessions.iter().position(|r| r.id == id).map(|i| self.sessions.remove(i));
+            let title = moved
+                .as_ref()
+                .or_else(|| self.row(id))
+                .map(|r| r.display_title().to_owned())
+                .unwrap_or_default();
+            if let Some(row) = moved {
+                if !self.archived_sessions.iter().any(|r| r.id == row.id) {
+                    self.archived_sessions.push(row);
+                    self.sort_archived();
+                }
+            }
             self.search_hits.retain(|h| h.id != id);
             if self.selected.as_deref() == Some(id) {
                 self.select(None);
             }
             self.toast = Some(Toast { text: format!("Archived \u{201c}{title}\u{201d}"), error: false, undo_archive: Some(id.to_owned()) });
         } else {
+            let moved = self.archived_sessions.iter().position(|r| r.id == id).map(|i| self.archived_sessions.remove(i));
+            if let Some(row) = moved {
+                if !self.sessions.iter().any(|r| r.id == row.id) {
+                    self.sessions.push(row);
+                    self.sort_sessions();
+                }
+            }
             self.toast = None;
         }
     }
@@ -2071,6 +2117,13 @@ impl Hermes {
         self.sessions = rows;
     }
 
+    fn sort_archived(&mut self) {
+        let key = |r: &SessionRow| self.activity.get(&r.id).copied().unwrap_or(r.started_at);
+        let mut rows = std::mem::take(&mut self.archived_sessions);
+        rows.sort_by(|a, b| key(b).total_cmp(&key(a)));
+        self.archived_sessions = rows;
+    }
+
     /// The providers and models to pick from (the backend caches the inventory for an hour).
     pub fn load_models(&mut self) {
         if self.conn != Conn::Connected || self.models.loading {
@@ -2234,6 +2287,7 @@ impl Hermes {
                 } else {
                     self.check_hermes_update();
                 }
+                self.archived_loading = false;
                 if creating {
                     // The new chat's first message still waits for it.
                     if let Some(chat) = self.chats.get_mut(DRAFT).filter(|c| !c.queued.is_empty()) {
@@ -2404,6 +2458,9 @@ impl Hermes {
                 }
                 self.sort_sessions();
                 self.cache_dirty = true;
+                if !self.archived_loaded {
+                    self.refresh_archived();
+                }
                 if self.list_dirty {
                     self.list_dirty = false;
                     self.refresh_list();
@@ -2478,11 +2535,20 @@ impl Hermes {
             }
             Pending::Title(id) => {
                 let title = str_of(&r, "title");
-                if let Some(row) = self.sessions.iter_mut().find(|row| row.id == id).filter(|_| !title.is_empty()) {
+                if let Some(row) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|row| row.id == id)
+                    .or_else(|| self.archived_sessions.iter_mut().find(|row| row.id == id))
+                    .filter(|_| !title.is_empty())
+                {
                     row.title = title;
                 }
             }
-            Pending::Archive { .. } => self.refresh_list(),
+            Pending::Archive { .. } => {
+                self.refresh_list();
+                self.refresh_archived();
+            }
             Pending::Activity(offset) => {
                 let rows = r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
                 for row in &rows {
@@ -2493,6 +2559,41 @@ impl Hermes {
                 self.sort_sessions();
                 if rows.len() == 100 && offset + 100 < 300 {
                     self.load_activity(offset + 100);
+                }
+            }
+            Pending::ArchivedList(offset) => {
+                let rows = r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+                if offset == 0 {
+                    self.archived_sessions.clear();
+                }
+                let mut seen: std::collections::HashSet<String> = self.archived_sessions.iter().map(|r| r.id.clone()).collect();
+                for row in &rows {
+                    let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
+                    if let Some(t) = row.get("last_activity_at").and_then(Value::as_f64) {
+                        let e = self.activity.entry(id.to_owned()).or_insert(t);
+                        *e = e.max(t);
+                    }
+                    if !seen.insert(id.to_owned()) {
+                        continue;
+                    }
+                    let preview = non_empty(str_of(row, "preview"))
+                        .or_else(|| non_empty(str_of(row, "first_message")))
+                        .unwrap_or_default();
+                    self.archived_sessions.push(SessionRow {
+                        id: id.to_owned(),
+                        title: str_of(row, "title"),
+                        preview,
+                        source: str_of(row, "source"),
+                        started_at: row.get("started_at").and_then(Value::as_f64).unwrap_or(0.0),
+                        message_count: row.get("message_count").and_then(Value::as_u64).unwrap_or(0),
+                    });
+                }
+                self.sort_archived();
+                if rows.len() == 100 && offset + 100 < 300 {
+                    self.load_archived(offset + 100);
+                } else {
+                    self.archived_loading = false;
+                    self.archived_loaded = true;
                 }
             }
             Pending::ModelOptions => {
@@ -2892,8 +2993,13 @@ impl Hermes {
             Pending::Archive { archived, .. } => {
                 self.toast(format!("Couldn't {} the chat: {msg}", if archived { "archive" } else { "restore" }), true);
                 self.refresh_list();
+                self.refresh_archived();
             }
             Pending::Activity(_) => {} // the list keeps the backend's order
+            Pending::ArchivedList(_) => {
+                self.archived_loading = false;
+                self.archived_loaded = true;
+            }
             Pending::ModelOptions => {
                 self.models.loading = false;
                 self.models.loaded = true;
@@ -3041,7 +3147,10 @@ impl Hermes {
         }
         // A chat can finish a turn before this window ever opened it (created on the session
         // socket, or started from another client): the listing already names its stored id.
-        if self.chats.contains_key(sid) || self.sessions.iter().any(|r| r.id == sid) {
+        if self.chats.contains_key(sid)
+            || self.sessions.iter().any(|r| r.id == sid)
+            || self.archived_sessions.iter().any(|r| r.id == sid)
+        {
             return Some(sid.to_owned());
         }
         None
@@ -3051,7 +3160,11 @@ impl Hermes {
         let kind = p.get("type").and_then(Value::as_str).unwrap_or("");
         let payload = p.get("payload").cloned().unwrap_or(Value::Null);
         match kind {
-            "sessions.changed" => return self.refresh_list(),
+            "sessions.changed" => {
+                self.refresh_list();
+                self.refresh_archived();
+                return;
+            }
             "cron.changed" => {
                 if self.cron.loaded {
                     self.cron_refresh();
@@ -3066,7 +3179,12 @@ impl Hermes {
             let target = payload.get("session_id").and_then(Value::as_str).unwrap_or(sid);
             let title = str_of(&payload, "title");
             if let Some(stored) = self.stored_for(target).or_else(|| Some(target.to_owned())) {
-                if let Some(row) = self.sessions.iter_mut().find(|r| r.id == stored) {
+                if let Some(row) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|r| r.id == stored)
+                    .or_else(|| self.archived_sessions.iter_mut().find(|r| r.id == stored))
+                {
                     row.title = title;
                 }
             }
@@ -3126,9 +3244,10 @@ impl Hermes {
             "tool.start" => {
                 chat.seal_assistant();
                 chat.activity = None;
+                let name = non_empty(str_of(&payload, "name")).unwrap_or_else(|| str_of(&payload, "tool_name"));
                 chat.items.push(Item::Tool {
                     id: str_of(&payload, "tool_id"),
-                    name: str_of(&payload, "name"),
+                    name,
                     context: first_line(&str_of(&payload, "context")),
                     summary: String::new(),
                     done: false,
@@ -3137,22 +3256,27 @@ impl Hermes {
             "tool.complete" => {
                 let id = str_of(&payload, "tool_id");
                 let summary = first_line(&str_of(&payload, "summary"));
+                let name = non_empty(str_of(&payload, "name")).unwrap_or_else(|| str_of(&payload, "tool_name"));
                 let found = chat.items.iter_mut().rev().find_map(|i| match i {
-                    Item::Tool { id: tid, done, summary: s, .. } if *tid == id => Some((done, s)),
+                    Item::Tool { id: tid, done, summary: s, name: n, .. } if *tid == id => Some((done, s, n)),
                     _ => None,
                 });
                 match found {
-                    Some((done, s)) => {
+                    Some((done, s, n)) => {
                         *done = true;
                         *s = summary;
+                        if n.is_empty() && !name.is_empty() {
+                            *n = name;
+                        }
                     }
-                    None => chat.items.push(Item::Tool {
+                    None if !name.is_empty() || !summary.is_empty() => chat.items.push(Item::Tool {
                         id,
-                        name: str_of(&payload, "name"),
+                        name,
                         context: String::new(),
                         summary,
                         done: true,
                     }),
+                    None => {}
                 }
             }
             "todo.updated" => chat.set_todos(&payload),
@@ -3485,9 +3609,51 @@ fn first_line(s: &str) -> String {
     if line.chars().count() > 160 { format!("{}…", line.chars().take(160).collect::<String>()) } else { line.to_owned() }
 }
 
+/// Extracts a short one-line context from a tool call's `arguments` (either a JSON object
+/// or a JSON-encoded string, as OpenAI/Hermes transcripts store them).
+fn tool_args_context(args: Option<&Value>) -> String {
+    let parsed;
+    let obj = match args {
+        Some(Value::Object(m)) => m,
+        Some(Value::String(s)) => {
+            if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(s) {
+                parsed = m;
+                &parsed
+            } else {
+                return first_line(s);
+            }
+        }
+        _ => return String::new(),
+    };
+    const KEYS: &[&str] = &[
+        "command", "cmd", "path", "file_path", "filename", "query", "url",
+        "pattern", "goal", "prompt", "action", "text", "name",
+    ];
+    for key in KEYS {
+        if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+            let line = first_line(s);
+            if !line.is_empty() {
+                return line;
+            }
+        }
+    }
+    for v in obj.values() {
+        if let Some(s) = v.as_str() {
+            let line = first_line(s);
+            if !line.is_empty() {
+                return line;
+            }
+        }
+    }
+    String::new()
+}
+
 /// A stored transcript as chat items.
 fn transcript(messages: &[Value]) -> Vec<Item> {
     let mut items = Vec::with_capacity(messages.len());
+    // Assistant messages often carry the tool name and arguments in `tool_calls` while the
+    // matching `role: "tool"` result row only carries `tool_call_id` (and output text).
+    let mut call_meta: HashMap<String, (String, String)> = HashMap::new();
     for m in messages {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
         let text = match (m.get("text"), m.get("content")) {
@@ -3500,16 +3666,54 @@ fn transcript(messages: &[Value]) -> Vec<Item> {
                 .join("\n"),
             _ => String::new(),
         };
+        if role == "assistant" {
+            if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+                for tc in calls {
+                    let cid = non_empty(str_of(tc, "id"))
+                        .or_else(|| non_empty(str_of(tc, "tool_call_id")))
+                        .or_else(|| non_empty(str_of(tc, "tool_id")))
+                        .unwrap_or_default();
+                    let func = tc.get("function");
+                    let cname = func
+                        .and_then(|f| non_empty(str_of(f, "name")))
+                        .or_else(|| non_empty(str_of(tc, "name")))
+                        .or_else(|| non_empty(str_of(tc, "tool_name")))
+                        .unwrap_or_default();
+                    let cctx = non_empty(first_line(&str_of(tc, "context")))
+                        .or_else(|| non_empty(tool_args_context(func.and_then(|f| f.get("arguments")))))
+                        .or_else(|| non_empty(tool_args_context(tc.get("arguments"))))
+                        .unwrap_or_default();
+                    if !cid.is_empty() && (!cname.is_empty() || !cctx.is_empty()) {
+                        call_meta.insert(cid, (cname, cctx));
+                    }
+                }
+            }
+        }
         match role {
             "user" if !text.trim().is_empty() => items.push(Item::User { text, row_id: m.get("row_id").and_then(Value::as_i64), files: Vec::new() }),
             "assistant" if !text.trim().is_empty() => items.push(Item::Assistant { text, streaming: false }),
-            "tool" => items.push(Item::Tool {
-                id: str_of(m, "tool_call_id"),
-                name: str_of(m, "name"),
-                context: first_line(&str_of(m, "context")),
-                summary: String::new(),
-                done: true,
-            }),
+            "tool" => {
+                let id = non_empty(str_of(m, "tool_call_id"))
+                    .or_else(|| non_empty(str_of(m, "tool_id")))
+                    .or_else(|| non_empty(str_of(m, "id")))
+                    .unwrap_or_default();
+                let meta = call_meta.get(&id);
+                let name = non_empty(str_of(m, "name"))
+                    .or_else(|| non_empty(str_of(m, "tool_name")))
+                    .or_else(|| meta.and_then(|(n, _)| non_empty(n.clone())))
+                    .unwrap_or_default();
+                let context = non_empty(first_line(&str_of(m, "context")))
+                    .or_else(|| meta.and_then(|(_, c)| non_empty(c.clone())))
+                    .or_else(|| non_empty(tool_args_context(m.get("arguments"))))
+                    .unwrap_or_default();
+                let summary = non_empty(first_line(&str_of(m, "summary")))
+                    .or_else(|| if context.is_empty() { non_empty(first_line(&text)) } else { None })
+                    .unwrap_or_default();
+                // Skip completely empty tool rows (no name, no context, no summary).
+                if !name.is_empty() || !context.is_empty() || !summary.is_empty() {
+                    items.push(Item::Tool { id, name, context, summary, done: true });
+                }
+            }
             _ => {}
         }
     }
@@ -3541,4 +3745,59 @@ fn last_action_line(r: &Value) -> Option<String> {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn transcript_hydrates_tools_from_assistant_tool_calls_and_drops_empty_ghosts() {
+        let msgs = vec![
+            json!({"role": "user", "text": "check disk"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "terminal", "arguments": "{\"command\": \"df -h\"}"}
+                    }
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "Filesystem Size Used"}),
+            json!({"role": "tool", "tool_call_id": "call_2", "tool_name": "read_file", "content": "line 1\nline 2"}),
+            // Completely blank tool row with no metadata or content should be dropped.
+            json!({"role": "tool", "tool_call_id": "call_empty"}),
+            json!({"role": "assistant", "text": "All good."}),
+        ];
+        let items = transcript(&msgs);
+        assert_eq!(items.len(), 4);
+        assert!(matches!(&items[1], Item::Tool { id, name, context, .. }
+            if id == "call_1" && name == "terminal" && context == "df -h"));
+        assert!(matches!(&items[2], Item::Tool { id, name, summary, .. }
+            if id == "call_2" && name == "read_file" && summary == "line 1"));
+    }
+
+    #[test]
+    fn archiving_moves_chat_between_sessions_and_archive_folder() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.conn = Conn::Connected;
+        h.sessions = vec![
+            SessionRow { id: "s1".into(), title: "First".into(), preview: String::new(), source: "gui".into(), started_at: 200.0, message_count: 2 },
+            SessionRow { id: "s2".into(), title: "Second".into(), preview: String::new(), source: "gui".into(), started_at: 100.0, message_count: 2 },
+        ];
+        h.set_archived("s1", true);
+        assert!(h.is_archived("s1"));
+        assert_eq!(h.sessions.len(), 1);
+        assert_eq!(h.archived_sessions.len(), 1);
+        assert_eq!(h.row("s1").map(|r| r.display_title()), Some("First"));
+
+        h.set_archived("s1", false);
+        assert!(!h.is_archived("s1"));
+        assert_eq!(h.sessions.len(), 2);
+        assert!(h.archived_sessions.is_empty());
+    }
 }

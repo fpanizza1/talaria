@@ -1,4 +1,4 @@
-//! Headless scenes (`--scene demo`, `--scene grouped`, `--scene settings`, `--scene list` with
+//! Headless scenes (`--scene demo`, `--scene archive`, `--scene settings`, `--scene list` with
 //! `--size 390x844` for the phone layout) for checking the UI
 //! without a backend: `cargo run -- --snap target/demo.png --scene demo`.
 //!
@@ -10,7 +10,7 @@ use crate::State;
 use crate::net::Inbound;
 
 pub const SCENES: &[(&str, fn(&mut State))] =
-    &[("demo", demo), ("grouped", grouped), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("market", market), ("progress", progress), ("attach", attach), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash), ("update", update), ("updating", updating), ("hermes-update", hermes_update), ("hermes-updating", hermes_updating)];
+    &[("demo", demo), ("archive", archive), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("market", market), ("progress", progress), ("attach", attach), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash), ("update", update), ("updating", updating), ("hermes-update", hermes_update), ("hermes-updating", hermes_updating)];
 
 fn feed(s: &mut State, v: Value) { s.h.on_inbound(Inbound::Frame(v)); }
 
@@ -188,10 +188,14 @@ The Iberia one is the best balance."},
     ], "info": {"model": "deepseek-flash", "provider": "deepseek"}}}));
 }
 
-fn grouped(s: &mut State) {
+fn archive(s: &mut State) {
     demo(s);
-    s.cfg.group_by_channel = true;
-    s.collapsed.insert("Slack".into());
+    s.h.archived_loaded = true;
+    s.h.archived_sessions = vec![
+        crate::hermes::SessionRow { id: "a1".into(), title: "Old server migration".into(), preview: "moved nginx".into(), source: "gui".into(), started_at: 1_760_000_000.0, message_count: 8 },
+        crate::hermes::SessionRow { id: "a2".into(), title: "Tax receipts 2025".into(), preview: "pdf summary".into(), source: "telegram".into(), started_at: 1_759_000_000.0, message_count: 4 },
+    ];
+    s.archive_open = true;
 }
 
 fn settings(s: &mut State) {
@@ -202,8 +206,7 @@ fn settings(s: &mut State) {
 
 /// The chat list as a phone shows it, full screen (`--size 390x844`); wide windows show the demo.
 fn list(s: &mut State) {
-    grouped(s);
-    s.cfg.group_by_channel = false;
+    demo(s);
     s.list_open = true;
 }
 

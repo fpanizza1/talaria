@@ -123,6 +123,11 @@ fn item(i: &Item) -> Option<CachedItem> {
         Item::Assistant { streaming: true, .. } => return None,
         Item::Assistant { text, .. } => CachedItem::Assistant { text: clip(text) },
         Item::Tool { done: false, .. } => return None,
+        Item::Tool { name, context, summary, .. }
+            if name.trim().is_empty() && context.trim().is_empty() && summary.trim().is_empty() =>
+        {
+            return None;
+        }
         Item::Tool { id, name, context, summary, .. } => CachedItem::Tool { id: id.clone(), name: name.clone(), context: clip(context), summary: clip(summary) },
         Item::Command { done: false, .. } => return None,
         Item::Command { text, output, error, turn, .. } => CachedItem::Command { text: clip(text), output: clip(output), error: *error, turn: *turn },
@@ -132,16 +137,21 @@ fn item(i: &Item) -> Option<CachedItem> {
     })
 }
 
-fn unitem(i: CachedItem) -> Item {
-    match i {
+fn unitem(i: CachedItem) -> Option<Item> {
+    Some(match i {
         // A stored row id may be stale by the time it is shown again: the resume brings fresh ones.
         CachedItem::User { text, files } => Item::User { text, row_id: None, files },
         CachedItem::Assistant { text } => Item::Assistant { text, streaming: false },
+        CachedItem::Tool { name, context, summary, .. }
+            if name.trim().is_empty() && context.trim().is_empty() && summary.trim().is_empty() =>
+        {
+            return None;
+        }
         CachedItem::Tool { id, name, context, summary } => Item::Tool { id, name, context, summary, done: true },
         CachedItem::Command { text, output, error, turn } => Item::Command { text, output, error, done: true, turn },
         CachedItem::Notice { text } => Item::Notice(text),
         CachedItem::Error { text } => Item::Error(text),
-    }
+    })
 }
 
 fn text_len(i: &CachedItem) -> usize {
@@ -209,7 +219,7 @@ pub fn apply(h: &mut Hermes, c: Cache) -> Option<String> {
             continue;
         }
         let mut chat = Chat::default();
-        chat.items = cc.items.into_iter().map(unitem).collect();
+        chat.items = cc.items.into_iter().filter_map(unitem).collect();
         chat.model = cc.model;
         chat.cached = true;
         h.chats.insert(cc.id, chat);

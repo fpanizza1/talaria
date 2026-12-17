@@ -24,7 +24,6 @@ pub struct Config {
     /// Access (both empty otherwise).
     pub access_id: String,
     pub access_secret: String,
-    pub group_by_channel: bool,
     /// `"light"`, `"dark"`, or empty to follow the system.
     pub theme: String,
 }

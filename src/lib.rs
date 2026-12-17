@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rune::{AppSpec, Cx, El, KeyEvent, PointerPress, ScrollSpec, TextEdit, Tx, col, el, memo, row, text};
-use rune_kit::shell::{PaneState, RowStatus, Sidebar, SidebarHeader, SidebarRow, SplitView, Toolbar};
+use rune_kit::shell::{PaneState, RowStatus, Sidebar, SidebarRow, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MenuItem, SegmentedControl, Switch, TextArea, TextInput, context_menu};
 
 use config::Config;
@@ -72,9 +72,8 @@ pub(crate) struct State {
     sidebar: PaneState,
     composer: TextEdit,
     filter: TextEdit,
-    collapsed: HashSet<String>,
-    /// How many chats each channel shows when grouped (more with "Show more").
-    shown: HashMap<String, usize>,
+    /// Whether the sidebar's Archive folder is expanded.
+    archive_open: bool,
     /// How many runs each scheduled task's card lists.
     runs_shown: HashMap<String, usize>,
     page: Page,
@@ -633,18 +632,13 @@ impl State {
 /// One line of the (virtualised) chat list.
 #[derive(Clone)]
 enum Entry {
-    Channel { source: String, count: usize, collapsed: bool },
+    ArchiveFolder { count: usize, open: bool },
+    ArchivedChat(usize),
     Chat(usize),
-    /// The "In messages" heading above full-text search hits.
+    /// A muted section heading ("Chats", "In Archive", "In messages", "No archived chats").
     Heading(String),
     Hit(usize),
-    /// "Show more" under a channel's first chats: the channel and how many are hidden.
-    More { source: String, hidden: usize },
 }
-
-/// Chats a channel shows at first when grouped, and how many more each "Show more" adds.
-const CHANNEL_FIRST: usize = 5;
-const CHANNEL_STEP: usize = 10;
 
 /// A chat with no title and no messages (an abandoned "new chat", or a channel's reset stub):
 /// left out of the sidebar, unless it is open or has something in it here.
@@ -668,10 +662,40 @@ fn entries(s: &State) -> Vec<Entry> {
             !is_cron(r) && !is_empty_chat(s, r) && (needle.is_empty() || r.title.to_lowercase().contains(&needle) || r.preview.to_lowercase().contains(&needle))
         })
         .collect();
-    let mut out = if s.cfg.group_by_channel && needle.is_empty() { grouped(s, &visible) } else { visible.iter().copied().map(Entry::Chat).collect() };
-    // While filtering, the backend's full-text search adds chats whose messages match.
-    if !needle.is_empty() {
-        let shown: HashSet<&str> = visible.iter().map(|&i| s.h.sessions[i].id.as_str()).collect();
+    let visible_archived: Vec<usize> = (0..s.h.archived_sessions.len())
+        .filter(|&i| {
+            let r = &s.h.archived_sessions[i];
+            !is_cron(r) && !is_empty_chat(s, r) && (needle.is_empty() || r.title.to_lowercase().contains(&needle) || r.preview.to_lowercase().contains(&needle))
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        out.push(Entry::ArchiveFolder { count: visible_archived.len(), open: s.archive_open });
+        if s.archive_open {
+            if visible_archived.is_empty() {
+                let msg = if s.h.archived_loading && !s.h.archived_loaded { "Loading archived chats…" } else { "No archived chats" };
+                out.push(Entry::Heading(msg.into()));
+            } else {
+                out.extend(visible_archived.into_iter().map(Entry::ArchivedChat));
+            }
+            if !visible.is_empty() {
+                out.push(Entry::Heading("Chats".into()));
+            }
+        }
+        out.extend(visible.into_iter().map(Entry::Chat));
+    } else {
+        out.extend(visible.iter().copied().map(Entry::Chat));
+        if !visible_archived.is_empty() {
+            out.push(Entry::Heading("In Archive".into()));
+            out.extend(visible_archived.iter().copied().map(Entry::ArchivedChat));
+        }
+        // While filtering, the backend's full-text search adds chats whose messages match.
+        let shown: HashSet<&str> = visible
+            .iter()
+            .map(|&i| s.h.sessions[i].id.as_str())
+            .chain(visible_archived.iter().map(|&i| s.h.archived_sessions[i].id.as_str()))
+            .collect();
         let hits: Vec<usize> = (0..s.h.search_hits.len()).filter(|&i| !shown.contains(s.h.search_hits[i].id.as_str())).collect();
         if !hits.is_empty() {
             out.push(Entry::Heading("In messages".into()));
@@ -683,74 +707,106 @@ fn entries(s: &State) -> Vec<Entry> {
     out
 }
 
-fn grouped(s: &State, visible: &[usize]) -> Vec<Entry> {
-    // Channels in order of their most recent chat; chats keep their recency order within one.
-    // One pass, each chat's label made once: this runs on every view (each streamed token).
-    let mut order: Vec<(String, Vec<usize>)> = Vec::new();
-    for &i in visible {
-        let label = channel_label(&s.h.sessions[i].source);
-        match order.iter_mut().find(|(l, _)| *l == label) {
-            Some((_, members)) => members.push(i),
-            None => order.push((label, vec![i])),
-        }
-    }
-    let mut out = Vec::with_capacity(visible.len() + order.len());
-    for (label, members) in order {
-        let collapsed = s.collapsed.contains(&label);
-        out.push(Entry::Channel { source: label.clone(), count: members.len(), collapsed });
-        if !collapsed {
-            let limit = s.shown.get(&label).copied().unwrap_or(CHANNEL_FIRST);
-            let hidden = members.len().saturating_sub(limit);
-            out.extend(members.into_iter().take(limit).map(Entry::Chat));
-            if hidden > 0 {
-                out.push(Entry::More { source: label, hidden });
-            }
-        }
-    }
-    out
-}
-
 fn entry_key(s: &State, e: &Entry) -> String {
     match e {
-        Entry::Channel { source, .. } => format!("ch:{source}"),
+        Entry::ArchiveFolder { .. } => "folder:archive".into(),
+        Entry::ArchivedChat(i) => format!("a:{}", s.h.archived_sessions[*i].id),
         Entry::Chat(i) => format!("s:{}", s.h.sessions[*i].id),
         Entry::Heading(t) => format!("h:{t}"),
         Entry::Hit(i) => format!("hit:{}", s.h.search_hits[*i].id),
-        Entry::More { source, .. } => format!("more:{source}"),
+    }
+}
+
+fn chat_sidebar_row(s: &State, r: &hermes::SessionRow, indented: bool, k: &Kit, dark: bool) -> El {
+    let subtitle = when(s.h.last_activity(r));
+    let selected = s.h.selected.as_deref() == Some(r.id.as_str()) && s.page == Page::Chat;
+    // 0: none, 1: needs attention, 2: busy, 3: unread.
+    let status = s.h.chats.get(&r.id).map_or(0u8, |c| {
+        if c.needs_attention() {
+            1
+        } else if c.running {
+            2
+        } else if c.unread {
+            3
+        } else {
+            0
+        }
+    });
+    let renaming = s.renaming.as_deref() == Some(r.id.as_str());
+    let build = || {
+        let (id, rename_id, menu_id) = (r.id.clone(), r.id.clone(), r.id.clone());
+        let mut row = SidebarRow::new(r.display_title().to_owned())
+            .height(ROW)
+            .subtitle(subtitle.clone())
+            .selected(selected)
+            .on_select(move |s: &mut State, _| s.open(Some(id.clone())))
+            .on_double_click(move |s: &mut State, _| s.start_rename(&rename_id));
+        if renaming {
+            row = row.renaming(
+                &s.rename,
+                |s: &mut State| &mut s.rename,
+                |s: &mut State, _| {
+                    if let Some(id) = s.renaming.take() {
+                        let title = s.rename.text.clone();
+                        s.h.rename(&id, &title);
+                    }
+                },
+                |s: &mut State, _| s.renaming = None,
+            );
+        }
+        match status {
+            1 => row = row.status(RowStatus::Attention),
+            2 => row = row.status(RowStatus::Busy),
+            3 => row = row.status(RowStatus::Unread),
+            _ => {}
+        }
+        let el_row = row.build(k).on_secondary_press(move |s: &mut State, p, _| {
+            s.msg_menu = None;
+            s.menu = Some((menu_id.clone(), p));
+        });
+        if indented { col().w_full().pl(12.0).child(el_row) } else { el_row }
+    };
+    if renaming {
+        build()
+    } else {
+        memo(format!("row/{}/{indented}", r.id), (r.display_title(), &subtitle, selected, status, dark), build)
     }
 }
 
 fn entry_row(s: &State, e: &Entry, k: &Kit, dark: bool) -> El {
+    let c = &k.c;
     match e {
-        Entry::Channel { source, count, collapsed } => {
-            let label = source.clone();
-            col().w_full().h(ROW).justify_end().pb(2.0).child(
-                SidebarHeader::new(source.clone())
-                    .count(*count)
-                    .collapsed(*collapsed)
-                    .on_toggle(move |s: &mut State, _| {
-                        if !s.collapsed.remove(&label) {
-                            s.collapsed.insert(label.clone());
-                        }
-                    })
-                    .build(k),
-            )
-        }
-        Entry::More { source, hidden } => {
-            let label = source.clone();
-            let more = (*hidden).min(CHANNEL_STEP);
-            col().w_full().h(ROW).justify_center().child(
-                Button::new(format!("Show {more} more"))
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut State| {
-                        *s.shown.entry(label.clone()).or_insert(CHANNEL_FIRST) += CHANNEL_STEP;
-                    })
-                    .build(k),
-            )
+        Entry::ArchiveFolder { count, open } => {
+            let arrow = rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, 11.0)
+                .key("archive-folder-arrow")
+                .color(c.text_faint)
+                .rotate(if *open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+                .rotate_motion(rune::Curve::tween(0.18, rune::Easing::EASE_OUT));
+            let mut line = row()
+                .w_full()
+                .h(ROW)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .hover_fill(c.hover)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    tx.animated();
+                    s.archive_open = !s.archive_open;
+                    if s.archive_open && !s.h.archived_loaded {
+                        s.h.refresh_archived();
+                    }
+                })
+                .child(rune::icon(&FOLDER, 14.0).color(c.text_muted))
+                .child(text("Archive").font(k.ty.ui_medium).color(c.text_muted).grow(1.0));
+            if *count > 0 {
+                line = line.child(text(count.to_string()).font(k.ty.small).color(c.text_faint));
+            }
+            line.child(arrow)
         }
         Entry::Heading(t) => {
-            col().w_full().h(ROW).justify_end().pb(6.0).px(8.0).child(text(t.clone()).font(k.ty.small_medium).color(k.c.text_faint))
+            col().w_full().h(ROW).justify_end().pb(6.0).px(8.0).child(text(t.clone()).font(k.ty.small_medium).color(c.text_faint))
         }
         Entry::Hit(i) => {
             let hit = &s.h.search_hits[*i];
@@ -768,67 +824,8 @@ fn entry_row(s: &State, e: &Entry, k: &Kit, dark: bool) -> El {
                     s.menu = Some((menu_id.clone(), p));
                 })
         }
-        Entry::Chat(i) => {
-            let r = &s.h.sessions[*i];
-            let subtitle = if s.cfg.group_by_channel {
-                if r.title.trim().is_empty() { String::new() } else { r.preview.clone() }
-            } else {
-                when(s.h.last_activity(r))
-            };
-            let selected = s.h.selected.as_deref() == Some(r.id.as_str()) && s.page == Page::Chat;
-            // 0: none, 1: needs attention, 2: busy, 3: unread.
-            let status = s.h.chats.get(&r.id).map_or(0u8, |c| {
-                if c.needs_attention() {
-                    1
-                } else if c.running {
-                    2
-                } else if c.unread {
-                    3
-                } else {
-                    0
-                }
-            });
-            let renaming = s.renaming.as_deref() == Some(r.id.as_str());
-            let build = || {
-                let (id, rename_id, menu_id) = (r.id.clone(), r.id.clone(), r.id.clone());
-                let mut row = SidebarRow::new(r.display_title().to_owned())
-                    .height(ROW)
-                    .subtitle(subtitle.clone())
-                    .selected(selected)
-                    .on_select(move |s: &mut State, _| s.open(Some(id.clone())))
-                    .on_double_click(move |s: &mut State, _| s.start_rename(&rename_id));
-                if renaming {
-                    row = row.renaming(
-                        &s.rename,
-                        |s: &mut State| &mut s.rename,
-                        |s: &mut State, _| {
-                            if let Some(id) = s.renaming.take() {
-                                let title = s.rename.text.clone();
-                                s.h.rename(&id, &title);
-                            }
-                        },
-                        |s: &mut State, _| s.renaming = None,
-                    );
-                }
-                match status {
-                    1 => row = row.status(RowStatus::Attention),
-                    2 => row = row.status(RowStatus::Busy),
-                    3 => row = row.status(RowStatus::Unread),
-                    _ => {}
-                }
-                row.build(k).on_secondary_press(move |s: &mut State, p, _| {
-                    s.msg_menu = None;
-                    s.menu = Some((menu_id.clone(), p));
-                })
-            };
-            // Every view (each streamed token) rebuilds the rows on screen: a row that looks the
-            // same is reused. The one being renamed holds a live text field, so it is built.
-            if renaming {
-                build()
-            } else {
-                memo(format!("row/{}", r.id), (r.display_title(), &subtitle, selected, status, dark), build)
-            }
-        }
+        Entry::ArchivedChat(i) => chat_sidebar_row(s, &s.h.archived_sessions[*i], true, k, dark),
+        Entry::Chat(i) => chat_sidebar_row(s, &s.h.sessions[*i], false, k, dark),
     }
 }
 
@@ -876,15 +873,6 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         })
         .build(k)
         .key("filter");
-    let group = SegmentedControl::new(&["Recent", "By channel"], Some(usize::from(s.cfg.group_by_channel)))
-        .label("Group chats")
-        .width(None)
-        .on_pick(|s: &mut State, i, _| {
-            s.cfg.group_by_channel = i == 1;
-            config::save(&s.cfg);
-        })
-        .build(k)
-        .key("group");
 
     // Settings; a dot when the connection is down, whose details are on that page.
     let dot = match &s.h.conn {
@@ -917,7 +905,6 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         .header(skills)
         .header(market)
         .header(filter)
-        .header(group)
         .row_height(ROW);
     if let Some(t) = &s.h.toast {
         sb = sb.footer(toast(t, k));
@@ -953,6 +940,24 @@ static CLOCK: rune::Icon = rune::Icon {
     name: "hermes-clock",
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 5V8L10 9.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
+};
+
+static FOLDER: rune::Icon = rune::Icon {
+    name: "talaria-folder",
+    view: 16.0,
+    body: r#"<path d="M2.2 4.5C2.2 3.8 2.8 3.2 3.5 3.2H6.3L7.6 4.6H12.5C13.2 4.6 13.8 5.2 13.8 5.9V11.5C13.8 12.2 13.2 12.8 12.5 12.8H3.5C2.8 12.8 2.2 12.2 2.2 11.5Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
+};
+
+static ARCHIVE_ICON: rune::Icon = rune::Icon {
+    name: "talaria-archive",
+    view: 16.0,
+    body: r#"<rect x="2.2" y="3" width="11.6" height="2.8" rx="0.8" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M3.2 5.8V12.2C3.2 12.7 3.6 13.1 4.1 13.1H11.9C12.4 13.1 12.8 12.7 12.8 12.2V5.8" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M6.4 8.8H9.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
+};
+
+static UNARCHIVE_ICON: rune::Icon = rune::Icon {
+    name: "talaria-unarchive",
+    view: 16.0,
+    body: r#"<rect x="2.2" y="3" width="11.6" height="2.8" rx="0.8" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M3.2 5.8V12.2C3.2 12.7 3.6 13.1 4.1 13.1H11.9C12.4 13.1 12.8 12.7 12.8 12.2V5.8" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M8 11V7.6M6.3 9.2L8 7.5L9.7 9.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 static GEAR: rune::Icon = rune::Icon {
@@ -1219,8 +1224,10 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool, select:
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(row().size(14.0, 14.0).center().child(mark))
-                .child(text(name.clone()).font(k.ty.mono).color(c.text_muted).truncate());
+                .child(row().size(14.0, 14.0).center().child(mark));
+            if !name.trim().is_empty() {
+                line = line.child(text(name.clone()).font(k.ty.mono).color(c.text_muted).truncate());
+            }
             let detail = if !summary.is_empty() { summary } else { context };
             if !detail.is_empty() {
                 // The detail gives way first, so the name stays readable.
@@ -1578,15 +1585,28 @@ fn details_card(id: &str, details: El, k: &Kit) -> El {
         .child(details)
 }
 
+/// True when a finished tool item carries neither a name nor any detail text to display.
+fn is_blank_tool(item: &Item) -> bool {
+    matches!(
+        item,
+        Item::Tool { name, context, summary, done: true, .. }
+            if name.trim().is_empty() && context.trim().is_empty() && summary.trim().is_empty()
+    )
+}
+
 /// A run of one or more tool calls rendered as a friendly summary word with an inline chevron;
 /// clicking the word smoothly expands the technical details card with the Sitting girl perched on top.
 fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &Kit, dark: bool, touch: bool) -> El {
     let c = &k.c;
     let id = format!("{key}/{start}");
+    let visible_indices: Vec<usize> = (start..end).filter(|&j| !is_blank_tool(&chat.items[j])).collect();
+    if visible_indices.is_empty() {
+        return el().key(format!("tools/{id}"));
+    }
     let open = s.open_tools.contains(&id);
-    let tools = &chat.items[start..end];
-    let running = tools.iter().any(|t| matches!(t, Item::Tool { done: false, .. }));
-    let (pose, friendly) = mascot::tool_run_summary(tools);
+    let visible_tools: Vec<&Item> = visible_indices.iter().map(|&j| &chat.items[j]).collect();
+    let running = visible_tools.iter().any(|t| matches!(t, Item::Tool { done: false, .. }));
+    let (pose, friendly) = mascot::tool_run_summary(&visible_tools);
 
     let header = if open {
         // Reserve 38px height above the card so the 48x48 Sitting sprite's seat lands flush on the border
@@ -1616,7 +1636,7 @@ fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &K
 
     let mut group = col().w_full().key(format!("tools/{id}")).child(header);
     if open {
-        let list = (start..end).fold(col().w_full().gap(8.0), |list, j| {
+        let list = visible_indices.into_iter().fold(col().w_full().gap(8.0), |list, j| {
             list.child(item_view(key, j, &chat.items[j], k, dark, !touch))
         });
         group = group
@@ -1652,8 +1672,10 @@ fn activity_row(
 ) -> El {
     let c = &k.c;
     let (pose, label, tech_status) = mascot::active_status(chat);
-    let trailing_len = chat.items.len().saturating_sub(trailing_start);
-    let has_details = tech_status.is_some() || trailing_len > 0;
+    let trailing_visible: Vec<usize> = (trailing_start..chat.items.len())
+        .filter(|&j| !is_blank_tool(&chat.items[j]))
+        .collect();
+    let has_details = tech_status.is_some() || !trailing_visible.is_empty();
     let id = format!("{key}/activity");
     let open = has_details && s.open_tools.contains(&id);
 
@@ -1689,7 +1711,7 @@ fn activity_row(
                     .wrap_anywhere(),
             );
         }
-        for j in trailing_start..chat.items.len() {
+        for j in trailing_visible {
             details = details.child(item_view(key, j, &chat.items[j], k, dark, !touch));
         }
         block = block.child(details_card(&id, details, k));
@@ -3371,7 +3393,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let mut toolbar = Toolbar::new().title(title);
     if let Some(r) = s.h.selected.as_deref().and_then(|id| s.h.row(id)).filter(|_| s.page == Page::Chat) {
-        toolbar = toolbar.trailing(text(channel_label(&r.source)).font(k.ty.small).color(k.c.text_faint).key("channel"));
+        let archived = s.h.is_archived(&r.id);
+        let id = r.id.clone();
+        let archive_btn = IconButton::new(if archived { &UNARCHIVE_ICON } else { &ARCHIVE_ICON })
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .label(if archived { "Unarchive" } else { "Archive" })
+            .help(if archived { "Restore chat from Archive" } else { "Archive chat" })
+            .on_press(move |s: &mut State| s.h.set_archived(&id, !archived))
+            .build(&k)
+            .key("archive-chat");
+        toolbar = toolbar.trailing(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(text(channel_label(&r.source)).font(k.ty.small).color(k.c.text_faint).key("channel"))
+                .child(archive_btn),
+        );
     }
     if narrow {
         // Phone layout, a page: full screen, with a way back to the chat list (as Back does).
@@ -3413,13 +3451,16 @@ fn finish(s: &State, cx: &mut Cx<State>, k: &Kit, body: El, mut layer: Vec<El>) 
     let mut menu = context_menu("chat-menu", body, point).min_width(MENU_MIN_WIDTH);
     if let Some((id, _)) = &s.menu {
         let (rename_id, archive_id) = (id.clone(), id.clone());
+        let archived = s.h.is_archived(id);
         if s.h.row(id).is_some() {
             menu = menu.item(MenuItem::new("Rename").on_select(move |s: &mut State| s.start_rename(&rename_id)));
         }
-        menu = menu.item(MenuItem::new("Archive").on_select(move |s: &mut State| {
-            s.menu = None;
-            s.h.set_archived(&archive_id, true);
-        }));
+        menu = menu.item(
+            MenuItem::new(if archived { "Unarchive" } else { "Archive" }).on_select(move |s: &mut State| {
+                s.menu = None;
+                s.h.set_archived(&archive_id, !archived);
+            }),
+        );
     } else {
         menu = message_menu(s, menu);
     }
@@ -3553,8 +3594,7 @@ fn new_state(net: Net, cfg: Config) -> State {
         sidebar: PaneState::new(290.0).range(200.0, 520.0),
         composer,
         filter: TextEdit::new(""),
-        collapsed: HashSet::new(),
-        shown: HashMap::new(),
+        archive_open: false,
         runs_shown: HashMap::new(),
         page: Page::Chat,
         menu: None,

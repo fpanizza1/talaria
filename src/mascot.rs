@@ -100,7 +100,7 @@ pub fn classify_tool(name: &str) -> (Pose, &'static str, &'static str) {
 }
 
 /// Friendly label and pose for a run of one or more tool calls (active or finished).
-pub fn tool_run_summary(tools: &[Item]) -> (Pose, String) {
+pub fn tool_run_summary(tools: &[&Item]) -> (Pose, String) {
     let active = tools.iter().rev().find_map(|t| match t {
         Item::Tool { name, done: false, .. } => Some(name.as_str()),
         _ => None,
