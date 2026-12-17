@@ -9,6 +9,7 @@ mod cache;
 mod config;
 mod demo;
 mod hermes;
+mod mascot;
 mod net;
 mod update;
 
@@ -1513,45 +1514,196 @@ fn choice_row(choice: &str, picked: bool, k: &Kit) -> El {
         .child(col().grow(1.0).min_w(0.0).child(text(choice.to_owned()).font(k.ty.ui).color(c.text_base).wrap().wrap_anywhere()))
 }
 
-/// A run of tool calls as one line: how many, and the latest (a spinner while any runs). A
-/// press opens it to every call's own line.
+/// Smooth reveal curve for expanding and collapsing technical details cards.
+fn details_card_transition() -> rune::Transition {
+    rune::Transition::reveal(rune::Edge::Bottom)
+        .combined(rune::Transition::offset(0.0, -6.0))
+        .combined(rune::Transition::opacity())
+}
+
+/// Inline clickable status label + smoothly rotating disclosure chevron (no separate button box).
+fn disclosure_label(
+    toggle_id: String,
+    label: String,
+    open: bool,
+    expandable: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let mut r = row()
+        .gap(5.0)
+        .center_y()
+        .px(4.0)
+        .py(2.0)
+        .radius(6.0)
+        .child(text(label).font(k.ty.small_medium).color(c.text_muted).truncate());
+    if expandable {
+        let arrow = rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, 11.0)
+            .key(format!("{toggle_id}/arrow"))
+            .color(c.text_faint)
+            .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+            .rotate_motion(rune::Curve::tween(0.18, rune::Easing::EASE_OUT));
+        r = r
+            .hover_fill(c.hover)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                tx.animated();
+                if !s.open_tools.remove(&toggle_id) {
+                    s.open_tools.insert(toggle_id.clone());
+                }
+            })
+            .child(arrow);
+    }
+    r
+}
+
+/// Wraps `details` in the rounded card that smoothly unfurls downward on open and tucks back up on close.
+fn details_card(id: &str, details: El, k: &Kit) -> El {
+    let c = &k.c;
+    col()
+        .key(format!("{id}/card"))
+        .w_full()
+        .gap(8.0)
+        .pt(14.0)
+        .px(12.0)
+        .pb(10.0)
+        .radius(10.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .transition(details_card_transition())
+        .transition_motion(
+            rune::Curve::tween(0.22, rune::Easing::EASE_OUT),
+            rune::Curve::tween(0.16, rune::Easing::EASE_IN),
+        )
+        .child(details)
+}
+
+/// A run of one or more tool calls rendered as a friendly summary word with an inline chevron;
+/// clicking the word smoothly expands the technical details card with the Sitting girl perched on top.
 fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &Kit, dark: bool, touch: bool) -> El {
     let c = &k.c;
     let id = format!("{key}/{start}");
     let open = s.open_tools.contains(&id);
     let tools = &chat.items[start..end];
     let running = tools.iter().any(|t| matches!(t, Item::Tool { done: false, .. }));
-    let mark = if running { rune_kit::Spinner::new().build(k) } else { el().size(6.0, 6.0).radius(3.0).fill(c.text_faint) };
-    let latest = match tools.last() {
-        Some(Item::Tool { name, context, summary, .. }) => {
-            let detail = if !summary.is_empty() { summary } else { context };
-            if detail.is_empty() { name.clone() } else { format!("{name} · {detail}") }
-        }
-        _ => String::new(),
+    let (pose, friendly) = mascot::tool_run_summary(tools);
+
+    let header = if open {
+        // Reserve 38px height above the card so the 48x48 Sitting sprite's seat lands flush on the border
+        // while her dangling legs hang over y=38..46.
+        row()
+            .key(format!("{id}/head"))
+            .w_full()
+            .h(38.0)
+            .pl(54.0)
+            .pb(4.0)
+            .items_end()
+            .child(disclosure_label(id.clone(), friendly, true, true, k))
+    } else {
+        let mark = if running {
+            mascot::sprite(pose, dark, 40.0)
+        } else {
+            row().size(14.0, 14.0).center().child(el().size(6.0, 6.0).radius(3.0).fill(c.text_faint))
+        };
+        row()
+            .key(format!("{id}/head"))
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(mark)
+            .child(disclosure_label(id.clone(), friendly, false, true, k))
     };
-    let toggle = id.clone();
-    let header = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .hover_fill(c.hover)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut State| {
-            if !s.open_tools.remove(&toggle) {
-                s.open_tools.insert(toggle.clone());
-            }
-        })
-        .child(row().size(14.0, 14.0).center().child(mark))
-        .child(text(format!("{} tool calls", tools.len())).font(k.ty.small_medium).color(c.text_muted))
-        .child(text(latest).font(k.ty.small).color(c.text_faint).truncate())
-        .child(el().grow(1.0))
-        .child(rune::icon(if open { &CHEVRON_DOWN } else { &rune_kit::glyphs::CHEVRON_RIGHT }, 12.0).color(c.text_faint));
-    let mut group = col().w_full().gap(10.0).key(format!("tools/{id}")).child(header);
+
+    let mut group = col().w_full().key(format!("tools/{id}")).child(header);
     if open {
-        group = group.child((start..end).fold(col().w_full().gap(10.0).pl(8.0), |list, j| list.child(item_view(key, j, &chat.items[j], k, dark, !touch))));
+        let list = (start..end).fold(col().w_full().gap(8.0), |list, j| {
+            list.child(item_view(key, j, &chat.items[j], k, dark, !touch))
+        });
+        group = group
+            .child(details_card(&id, list, k))
+            .child(
+                mascot::sprite(mascot::Pose::Sitting, dark, 48.0)
+                    .key(format!("{id}/sitter"))
+                    .pin(Some(4.0), Some(0.0), None, None)
+                    .paint_order(1)
+                    .transition(
+                        rune::Transition::offset(0.0, -8.0).combined(rune::Transition::opacity()),
+                    )
+                    .transition_motion(
+                        rune::Curve::tween(0.22, rune::Easing::EASE_OUT),
+                        rune::Curve::tween(0.14, rune::Easing::EASE_IN),
+                    ),
+            );
     }
     group
+}
+
+/// The active turn indicator: full-body animated pixel girl paired with a friendly status word.
+/// When technical details exist, the status word itself carries a rotating arrow and smoothly
+/// reveals the technical details card with the girl perched on top of it.
+fn activity_row(
+    s: &State,
+    key: &str,
+    chat: &Chat,
+    trailing_start: usize,
+    k: &Kit,
+    dark: bool,
+    touch: bool,
+) -> El {
+    let c = &k.c;
+    let (pose, label, tech_status) = mascot::active_status(chat);
+    let trailing_len = chat.items.len().saturating_sub(trailing_start);
+    let has_details = tech_status.is_some() || trailing_len > 0;
+    let id = format!("{key}/activity");
+    let open = has_details && s.open_tools.contains(&id);
+
+    // Keep one stable container & sprite slot so expanding/collapsing glides smoothly without hard swaps.
+    let header = if open {
+        row()
+            .key("activity-head")
+            .w_full()
+            .h(38.0)
+            .pl(54.0)
+            .pb(4.0)
+            .items_end()
+            .child(disclosure_label(id.clone(), label, true, true, k))
+    } else {
+        row()
+            .key("activity-head")
+            .w_full()
+            .h(48.0)
+            .pl(54.0)
+            .center_y()
+            .child(disclosure_label(id.clone(), label, false, has_details, k))
+    };
+
+    let mut block = col().w_full().key("activity").child(header);
+    if open {
+        let mut details = col().w_full().gap(8.0);
+        if let Some(status_text) = tech_status {
+            details = details.child(
+                text(status_text)
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .wrap()
+                    .wrap_anywhere(),
+            );
+        }
+        for j in trailing_start..chat.items.len() {
+            details = details.child(item_view(key, j, &chat.items[j], k, dark, !touch));
+        }
+        block = block.child(details_card(&id, details, k));
+    }
+
+    // Single persistent mascot sprite: transitions smoothly from active pose to sitting on the card edge.
+    let sprite = mascot::sprite(if open { mascot::Pose::Sitting } else { pose }, dark, 48.0)
+        .key("activity-mascot")
+        .pin(Some(0.0), Some(0.0), None, None)
+        .offset(if open { 4.0 } else { 0.0 }, 0.0)
+        .offset_motion(rune::Curve::tween(0.20, rune::Easing::EASE_OUT))
+        .paint_order(1);
+
+    block.child(sprite)
 }
 
 fn choice_label(choice: &str) -> String {
@@ -1606,11 +1758,24 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
                 let reply = chat.items.iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |u| (u + 1).min(last));
                 if unread { reply } else { chat.items.iter().rposition(|i| matches!(i, Item::Assistant { .. })).unwrap_or(last) }
             });
-            // Two or more tool calls in a row fold into one line.
+            // While a turn is running, fold any trailing tool run right into the animated mascot
+            // activity block so the chat shows one clean friendly status + expandable details.
+            let trailing_start = if chat.running {
+                let mut t = chat.items.len();
+                while t > 0 && matches!(chat.items[t - 1], Item::Tool { .. }) {
+                    t -= 1;
+                }
+                t
+            } else {
+                chat.items.len()
+            };
+            // Any run of one or more tool calls folds behind a friendly word + expandable details.
             let mut i = 0;
-            while i < chat.items.len() {
-                let end = (i..chat.items.len()).find(|&j| !matches!(chat.items[j], Item::Tool { .. })).unwrap_or(chat.items.len());
-                if end - i >= 2 {
+            while i < trailing_start {
+                let end = (i..trailing_start)
+                    .find(|&j| !matches!(chat.items[j], Item::Tool { .. }))
+                    .unwrap_or(trailing_start);
+                if end > i {
                     let group = tool_group(s, &key, chat, i, end, k, dark, touch);
                     let target = land.filter(|t| (i..end).contains(t)).map(|_| format!("tools/{key}/{i}"));
                     body = body.child(land_on(group, &key, target));
@@ -1632,16 +1797,7 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
                 );
             }
             if chat.running {
-                let label = chat.activity.clone().unwrap_or_else(|| "Working…".into());
-                body = body.child(
-                    row()
-                        .key("activity")
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(rune_kit::Spinner::new().build(k))
-                        .child(text(label).font(k.ty.small).color(c.text_faint).truncate()),
-                );
+                body = body.child(activity_row(s, &key, chat, trailing_start, k, dark, touch));
             }
         }
         _ => {
