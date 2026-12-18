@@ -6,11 +6,15 @@
 //! function to send to Hermes. An update the app downloaded goes the other way: [`install`] hands its
 //! APK to `TalariaUpdate`'s installer thread, which waits in `nativeNextInstall`.
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
+use std::path::Path;
 use std::ptr;
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Condvar, LazyLock, Mutex};
 
-use jni_sys::{JNIEnv, jclass, jstring};
+use jni_sys::{JNIEnv, jboolean, jclass, jlong, jstring};
 
 /// What a tapped notification opens.
 pub enum Open {
@@ -163,5 +167,74 @@ unsafe fn rust_string(env: *mut JNIEnv, s: jstring) -> Option<String> {
         let out = String::from_utf16_lossy(std::slice::from_raw_parts(chars, len.max(0) as usize));
         (f.ReleaseStringChars.unwrap())(env, s, chars);
         Some(out)
+    }
+}
+
+/// A Java string from a Rust UTF-8 string (UTF-16, handling arbitrary Unicode filenames cleanly).
+unsafe fn java_string(env: *mut JNIEnv, s: &str) -> jstring {
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    // SAFETY: `env` is valid for this thread; `utf16` lives across `NewString`.
+    unsafe { ((**env).NewString.unwrap())(env, utf16.as_ptr(), utf16.len() as i32) }
+}
+
+// -- Saving downloaded files into MediaStore.Downloads (`TalariaFiles.kt`) ----
+
+static NEXT_SAVE_ID: AtomicU64 = AtomicU64::new(1);
+static SAVE_QUEUE: LazyLock<(Mutex<VecDeque<String>>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(VecDeque::new()), Condvar::new()));
+static SAVE_WAITERS: LazyLock<Mutex<HashMap<u64, SyncSender<Result<String, String>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Hands the staged file at `src_path` to `TalariaFiles` to save into `MediaStore.Downloads`,
+/// blocking the worker thread until Android finishes and returning the saved display name.
+pub fn save_download(src_path: &Path, filename: &str, mime: &str) -> Result<String, String> {
+    let id = NEXT_SAVE_ID.fetch_add(1, Ordering::Relaxed);
+    let clean = |s: &str| s.replace(['\n', '\r'], " ");
+    let payload = format!("{id}\n{}\n{}\n{}", clean(filename), clean(mime), clean(&src_path.to_string_lossy()));
+    let (tx, rx) = mpsc::sync_channel(1);
+    SAVE_WAITERS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+    {
+        let (lock, cv) = &*SAVE_QUEUE;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(payload);
+        cv.notify_one();
+    }
+    match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+        Ok(res) => res,
+        Err(_) => {
+            SAVE_WAITERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            Err("Timed out saving file to Downloads".into())
+        }
+    }
+}
+
+/// `TalariaFiles.nativeNextSave()`: blocks the downloads worker thread until there is a file to save.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_talaria_TalariaFiles_nativeNextSave(env: *mut JNIEnv, _class: jclass) -> jstring {
+    let (lock, cv) = &*SAVE_QUEUE;
+    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let payload = loop {
+        if let Some(p) = q.pop_front() {
+            break p;
+        }
+        q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+    };
+    drop(q);
+    // SAFETY: called by ART with a valid JNIEnv.
+    unsafe { java_string(env, &payload) }
+}
+
+/// `TalariaFiles.nativeSaveResult(id, ok, detail)`: delivers the save outcome back to the waiting thread.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_talaria_TalariaFiles_nativeSaveResult(
+    env: *mut JNIEnv,
+    _class: jclass,
+    id: jlong,
+    ok: jboolean,
+    detail: jstring,
+) {
+    // SAFETY: called by ART with a valid env and live (or null) string reference.
+    let detail = unsafe { rust_string(env, detail) }.unwrap_or_default();
+    if let Some(tx) = SAVE_WAITERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(id as u64)) {
+        let _ = tx.send(if ok != 0 { Ok(detail) } else { Err(detail) });
     }
 }

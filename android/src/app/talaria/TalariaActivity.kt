@@ -24,6 +24,8 @@ class TalariaActivity : RuneActivity() {
         TalariaPush.start(this)
         // Installs an update the app downloaded (Sidebar › Update).
         TalariaUpdate.start(this)
+        // Saves downloaded Hermes files into MediaStore.Downloads.
+        TalariaFiles.start(this)
         openFrom(intent)
     }
 

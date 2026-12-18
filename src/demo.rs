@@ -531,6 +531,39 @@ mod tests {
         }
     }
 
+    /// `MEDIA:<path>` in an assistant reply renders as an inline clickable file chip (icon + name)
+    /// that starts a download on press; inline code stays literal.
+    #[test]
+    fn inline_media_chips_render_and_start_downloads() {
+        let mut rt = desktop(demo);
+        let items = &mut rt.state.h.chats.get_mut("s1").unwrap().items;
+        items.push(crate::hermes::Item::User { text: "send the report".into(), row_id: None, files: Vec::new() });
+        items.push(crate::hermes::Item::Assistant {
+            text: r#"Here is MEDIA:/home/user/quarterly-report.pdf and MEDIA:"/tmp/rack photo.png" (not `MEDIA:/tmp/code.txt`)."#.into(),
+            streaming: false,
+        });
+        rt.invalidate();
+        settle(&mut rt);
+
+        let chips: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("media/")))
+            .collect();
+        assert_eq!(chips.len(), 2, "two inline MEDIA chips, skipping inline code");
+        assert_eq!(chips[0].role, "button");
+        assert_eq!(chips[0].label.as_deref(), Some("Download quarterly-report.pdf"));
+        assert_eq!(chips[1].label.as_deref(), Some("Download rack photo.png"));
+
+        let r = chips[0].rect;
+        tap(&mut rt, (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
+        assert_eq!(
+            rt.state.downloads.get("/home/user/quarterly-report.pdf"),
+            Some(&crate::FileDownload::Active(0)),
+            "clicking the inline chip starts downloading its remote path"
+        );
+    }
+
     /// A scene on a desktop-sized window.
     fn desktop(scene: fn(&mut State)) -> Runtime<State> {
         let net = crate::net::Net::start(|_| {});

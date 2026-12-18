@@ -8,6 +8,7 @@ mod android;
 mod cache;
 mod config;
 mod demo;
+mod files;
 mod hermes;
 mod mascot;
 mod net;
@@ -17,9 +18,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use rune::{AppSpec, Cx, El, KeyEvent, PointerPress, ScrollSpec, TextEdit, Tx, col, el, memo, row, text};
+use rune::{AppSpec, Cx, El, InlineAlign, InlineBox, KeyEvent, PointerPress, ScrollSpec, TextEdit, Tx, col, el, memo, row, text};
 use rune_kit::shell::{PaneState, RowStatus, Sidebar, SidebarRow, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MenuItem, SegmentedControl, Switch, TextArea, TextInput, context_menu};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, InlineBoxItem, InlineDecorations, Kit, Markdown, MenuItem, SegmentedControl, Switch, TextArea, TextInput, context_menu};
 
 use config::Config;
 use hermes::{Chat, Conn, Hermes, HermesUpdate, Item, channel_label};
@@ -150,6 +151,18 @@ pub(crate) struct State {
     hermes_update_hidden: Option<String>,
     /// The local cache of chats (`cache.rs`); `None` keeps none (headless scenes and tests).
     cache_file: Option<std::path::PathBuf>,
+    /// Per-remote-path download status for inline `MEDIA:<path>` file chips.
+    downloads: HashMap<String, FileDownload>,
+    /// Bumped whenever `downloads` changes so inline file chips re-render.
+    downloads_rev: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileDownload {
+    /// Download in progress (`0..=100`%; `0` when total size is unknown).
+    Active(u8),
+    /// Saved to Downloads under this filename.
+    Saved(String),
 }
 
 /// A short-lived note floating over the chat, where it shows on a phone too (the sidebar's
@@ -400,6 +413,68 @@ impl State {
         if !self.update.busy() && self.update.release().is_none_or(|old| old.version != r.version || matches!(self.update, Update::Available(_))) {
             self.update = Update::Available(r);
         }
+    }
+
+    /// Shows a short-lived toast over the chat and schedules its dismissal when running live.
+    fn show_popup(&mut self, title: String, detail: String, icon: &'static rune::Icon) {
+        self.popups += 1;
+        let id = self.popups;
+        self.popup = Some(Popup { id, title, detail, icon });
+        if let Some(app) = APP.get().cloned() {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(POPUP_SECS));
+                app.update(move |s: &mut State, _| {
+                    if s.popup.as_ref().is_some_and(|p| p.id == id) {
+                        s.popup = None;
+                    }
+                });
+            });
+        } else {
+            self.popup_timer = Some(id);
+        }
+    }
+
+    /// Inline `MEDIA:<path>` chip pressed: stream the file from Hermes straight into Downloads.
+    fn download_file(&mut self, path: String) {
+        if matches!(self.downloads.get(&path), Some(FileDownload::Active(_))) {
+            return;
+        }
+        self.downloads.insert(path.clone(), FileDownload::Active(0));
+        self.downloads_rev += 1;
+        let Some(app) = APP.get().cloned() else { return };
+        let net = self.h.net().clone();
+        let _ = std::thread::Builder::new().name("talaria-download".into()).spawn(move || {
+            let progress = {
+                let (app, path) = (app.clone(), path.clone());
+                move |pct| {
+                    let path = path.clone();
+                    app.update(move |s: &mut State, _| {
+                        if matches!(s.downloads.get(&path), Some(FileDownload::Active(_))) {
+                            s.downloads.insert(path, FileDownload::Active(pct));
+                            s.downloads_rev += 1;
+                        }
+                    });
+                }
+            };
+            match files::download_to_downloads(&net, &path, progress) {
+                Ok(saved) => {
+                    let detail = format!("{} ({})", saved.filename, files::format_size(saved.bytes));
+                    let name = saved.filename;
+                    app.update(move |s: &mut State, _| {
+                        s.downloads.insert(path, FileDownload::Saved(name));
+                        s.downloads_rev += 1;
+                        s.show_popup("Saved to Downloads".into(), detail, &rune_kit::glyphs::CIRCLE_CHECK);
+                    });
+                }
+                Err(e) => {
+                    app.update(move |s: &mut State, _| {
+                        s.downloads.remove(&path);
+                        s.downloads_rev += 1;
+                        s.show_popup("Download failed".into(), e, &rune_kit::glyphs::WARNING);
+                    });
+                }
+            }
+        });
     }
 
     /// Update pressed: download the release and install it, or, with nothing this build installs
@@ -1227,10 +1302,114 @@ fn open_link(_: &mut State, url: &str, tx: &mut Tx) {
     }
 }
 
+/// Builds an assistant reply's `Markdown` view, turning inline `MEDIA:<path>` references into
+/// clickable file chips (file icon + filename) that download directly to Downloads.
+fn assistant_markdown(
+    t: &str,
+    streaming: bool,
+    downloads: &HashMap<String, FileDownload>,
+    dl_rev: u64,
+    k: &Kit,
+    dark: bool,
+    select: bool,
+) -> El {
+    let mut md = Markdown::new(t.to_owned())
+        .streaming(streaming)
+        .selectable(select && !streaming)
+        .on_link_tx(open_link)
+        .wrap_anywhere(true)
+        .scroll_wide(true)
+        .wrap_code(true)
+        .windowed(true);
+
+    if t.contains("MEDIA:") {
+        let small = k.ty.small;
+        let fill = k.c.layer_02;
+        let hover = k.c.hover;
+        let border = k.c.border_base;
+        let fg = k.c.text_base;
+        let muted = k.c.text_muted;
+        let accent = k.c.info.icon;
+        let states: Rc<HashMap<String, FileDownload>> = Rc::new(downloads.clone());
+        md = md.on_inline_text_key((dark, dl_rev)).on_inline_text(move |ctx, content| {
+            let mut out = InlineDecorations::new();
+            for run in ctx.plain_runs() {
+                let slice = &content[run.clone()];
+                if !slice.contains("MEDIA:") {
+                    continue;
+                }
+                for m in files::find_media_tokens(slice, ctx.streaming()) {
+                    let range = run.start + m.range.start..run.start + m.range.end;
+                    let dl = states.get(&m.path);
+                    let label = match dl {
+                        Some(FileDownload::Active(pct)) if *pct > 0 => format!("{} ({pct}%)", m.name),
+                        Some(FileDownload::Active(_)) => format!("{}…", m.name),
+                        _ => m.name.clone(),
+                    };
+                    let icon = files::file_icon(&m.name);
+                    let icon_color = match dl {
+                        Some(FileDownload::Active(_)) => accent,
+                        _ => muted,
+                    };
+                    let saved = matches!(dl, Some(FileDownload::Saved(_)));
+                    let text_w = rune::text::measure(&label, &[], small, None).0;
+                    let text_w = if text_w.is_finite() { text_w.max(0.0) } else { 0.0 };
+                    // 6px left pad + 13px icon + 5px gap + label + optional 12px check + 5px gap + 7px right pad + 2px slack
+                    let extra = if saved { 17.0 } else { 0.0 };
+                    let width = (6.0 + 13.0 + 5.0 + text_w + extra + 7.0 + 2.0).clamp(48.0, 260.0);
+                    let height = 22.0;
+                    let path_click = m.path.clone();
+                    let help = match dl {
+                        Some(FileDownload::Active(pct)) if *pct > 0 => format!("Downloading ({pct}%)…\n{}", m.path),
+                        Some(FileDownload::Active(_)) => format!("Downloading…\n{}", m.path),
+                        Some(FileDownload::Saved(name)) => format!("Saved to Downloads as {name} (click to download again)\n{}", m.path),
+                        None => format!("Download to Downloads\n{}", m.path),
+                    };
+                    let mut chip = row()
+                        .key(format!("media/{}/{}", range.start, m.name))
+                        .size(width, height)
+                        .center_y()
+                        .gap(5.0)
+                        .px(6.0)
+                        .radius(6.0)
+                        .fill(fill)
+                        .hover_fill(hover)
+                        .border(1.0, border)
+                        .cursor(rune::Cursor::Pointer)
+                        .role("button")
+                        .focusable(true)
+                        .label(format!("Download {}", m.name))
+                        .help(help)
+                        .on_press(move |s: &mut State| s.download_file(path_click.clone()))
+                        .child(rune::icon(icon, 13.0).color(icon_color))
+                        .child(text(label).font(small).color(fg).truncate().shrink());
+                    if saved {
+                        chip = chip.child(rune::icon(&rune_kit::glyphs::CHECK_SMALL, 12.0).color(accent));
+                    }
+                    let slot = InlineBox::new(width, height).align(InlineAlign::TextCenter);
+                    out.push_inline_box(InlineBoxItem::replace(range, slot, chip).a11y_exclude_replaced(true));
+                }
+            }
+            out
+        });
+    }
+
+    md.build(k)
+}
+
 /// `select`: whether its text can be selected. Not on a phone, where a long press on selectable
 /// text starts Android's own text selection instead of opening the message's menu (whose Copy
 /// stands in for it).
-fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool, select: bool) -> El {
+fn item_view(
+    chat_key: &str,
+    i: usize,
+    item: &Item,
+    downloads: &HashMap<String, FileDownload>,
+    downloads_rev: u64,
+    k: &Kit,
+    dark: bool,
+    select: bool,
+) -> El {
     let c = &k.c;
     match item {
         // (The bubble alone: `message` lays it out at the right, with its actions.)
@@ -1253,11 +1432,15 @@ fn item_view(chat_key: &str, i: usize, item: &Item, k: &Kit, dark: bool, select:
         // above all); code still wraps. Windowed: a long reply (over 32 blocks, or a table over
         // 32 rows) builds and lays out only what is near the transcript's view, copy still
         // taking the whole of it, and a streaming one appends its new blocks without re-measuring.
-        Item::Assistant { text: t, streaming: false } => memo(format!("a/{chat_key}/{i}"), (t.len(), dark, select), || {
-            col().w_full().child(Markdown::new(t.clone()).selectable(select).on_link_tx(open_link).wrap_anywhere(true).scroll_wide(true).wrap_code(true).windowed(true).build(k))
-        }),
+        Item::Assistant { text: t, streaming: false } => {
+            let dl_rev = if t.contains("MEDIA:") { downloads_rev } else { 0 };
+            memo(format!("a/{chat_key}/{i}"), (t.len(), dark, select, dl_rev), || {
+                col().w_full().child(assistant_markdown(t, false, downloads, dl_rev, k, dark, select))
+            })
+        }
         Item::Assistant { text: t, streaming: true } => {
-            col().w_full().child(Markdown::new(t.clone()).streaming(true).on_link_tx(open_link).wrap_anywhere(true).scroll_wide(true).wrap_code(true).windowed(true).build(k))
+            let dl_rev = if t.contains("MEDIA:") { downloads_rev } else { 0 };
+            col().w_full().child(assistant_markdown(t, true, downloads, dl_rev, k, dark, select))
         }
         Item::Tool { name, context, summary, done, .. } => {
             let mark = if *done { el().size(6.0, 6.0).radius(3.0).fill(c.text_faint) } else { rune_kit::Spinner::new().build(k) };
@@ -1443,7 +1626,7 @@ fn message(s: &State, key: &str, chat: &Chat, i: usize, ends: &Ends, k: &Kit, da
                         .child(action(&REWIND, "Rewind", "Rewind to before this message").on_press(move |s: &mut State| s.rewind_to(&k2, i)).build(k)),
                 );
             }
-            line.child(item_view(key, i, item, k, dark, !touch))
+            line.child(item_view(key, i, item, &s.downloads, s.downloads_rev, k, dark, !touch))
         }
         Item::Assistant { streaming: false, text: t } if ends.ends.contains(&i) => {
             let show = hovered || ends.last == Some(i);
@@ -1462,11 +1645,11 @@ fn message(s: &State, key: &str, chat: &Chat, i: usize, ends: &Ends, k: &Kit, da
             }
             // On a phone only the last reply keeps the room (the others' actions are a long press away).
             let room = !touch || ends.last == Some(i);
-            let reply = col().w_full().gap(2.0).child(item_view(key, i, item, k, dark, !touch));
+            let reply = col().w_full().gap(2.0).child(item_view(key, i, item, &s.downloads, s.downloads_rev, k, dark, !touch));
             if room { reply.child(bar) } else { reply }
         }
-        Item::Assistant { streaming: false, .. } => col().w_full().child(item_view(key, i, item, k, dark, !touch)),
-        _ => return item_view(key, i, item, k, dark, !touch),
+        Item::Assistant { streaming: false, .. } => col().w_full().child(item_view(key, i, item, &s.downloads, s.downloads_rev, k, dark, !touch)),
+        _ => return item_view(key, i, item, &s.downloads, s.downloads_rev, k, dark, !touch),
     };
     let (k1, k2) = (key.to_owned(), key.to_owned());
     let mut wrapper = wrapper.key(format!("msg/{key}/{i}")).on_secondary_press(move |s: &mut State, p, _| {
@@ -1678,7 +1861,7 @@ fn tool_group(s: &State, key: &str, chat: &Chat, start: usize, end: usize, k: &K
     let mut group = col().w_full().key(format!("tools/{id}")).child(header);
     if open {
         let list = visible_indices.into_iter().fold(col().w_full().gap(8.0), |list, j| {
-            list.child(item_view(key, j, &chat.items[j], k, dark, !touch))
+            list.child(item_view(key, j, &chat.items[j], &s.downloads, s.downloads_rev, k, dark, !touch))
         });
         group = group
             .child(details_card(&id, list, k))
@@ -1753,7 +1936,7 @@ fn activity_row(
             );
         }
         for j in trailing_visible {
-            details = details.child(item_view(key, j, &chat.items[j], k, dark, !touch));
+            details = details.child(item_view(key, j, &chat.items[j], &s.downloads, s.downloads_rev, k, dark, !touch));
         }
         block = block.child(details_card(&id, details, k));
     }
@@ -3685,6 +3868,8 @@ fn new_state(net: Net, cfg: Config) -> State {
         update_hidden: None,
         hermes_update_hidden: None,
         cache_file: None,
+        downloads: HashMap::new(),
+        downloads_rev: 0,
     };
     s.h.select(None);
     s

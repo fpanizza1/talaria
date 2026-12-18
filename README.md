@@ -30,7 +30,9 @@ Named for Hermes' winged sandals.
 - **Attachments**: the paperclip in the composer opens the system file picker (the document picker
   on Android), or drop files on the chat (desktop). Photos and images (PNG, JPEG, GIF, WebP, BMP) go to
   the model to look at; other files are staged in the chat's workspace on the backend and referenced
-  in the message (`@file:`). Up to 25 MB each
+  in the message (`@file:`). Up to 25 MB each. Going the other way, when Hermes shares a file via
+  `MEDIA:<path>` (guided by the Talaria plugin), it renders inline with its file icon and name;
+  clicking it downloads straight to Downloads (needs the Talaria plugin on Hermes)
 - **Live progress** over the composer while Hermes works: its task list (the current step, or every
   step with its state), the workers it delegated to with what each is doing (**Steer** sends one
   guidance, **Stop** ends it), and how full the chat's context window is beside the send button
@@ -181,6 +183,7 @@ on Rune's first frame, Rune's own `android-hello` included; use a real device.
 | File | What |
 | --- | --- |
 | `src/update.rs` | Update check (GitHub releases tagged `desktop-v*` / `android-v*`), download and install; `TalariaUpdate.kt` installs on Android |
+| `src/files.rs` | Inline `MEDIA:<path>` parsing, file-type icons, and streaming downloads to Downloads (`TalariaFiles.kt` on Android) |
 | `src/net.rs` | One thread owning the `/api/ws` JSON-RPC socket: auth, heartbeat, reconnect |
 | `src/hermes.rs` | Sessions, transcripts and the protocol (`session.list/resume/create`, `prompt.submit`, events, approvals; edits are a truncating `prompt.submit`, rewinds `session.undo` per turn, forks `session.branch`) |
 | `src/lib.rs` | The UI (rune-kit `SplitView`, virtualised `Sidebar`, `Markdown`, `TextArea`) and `run()`; `src/main.rs` calls it on desktop |

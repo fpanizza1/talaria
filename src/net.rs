@@ -5,8 +5,9 @@
 //! inbound frame to the UI thread untouched and writes whatever the UI queues. It reconnects
 //! with backoff until told to stop. All protocol meaning lives in `hermes.rs`.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -89,6 +90,15 @@ fn refused(resp: &ureq::http::Response<ureq::Body>, access: Option<&Access>) -> 
         html: h("content-type").is_some_and(|t| t.starts_with("text/html")),
     };
     access_refusal(resp.status().as_u16(), &answer, access.is_some())
+}
+
+/// Metadata returned after streaming a file download to disk.
+#[derive(Clone, Debug)]
+pub struct DownloadMeta {
+    pub filename: String,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub mime: String,
+    pub bytes: u64,
 }
 
 /// What the network thread tells the UI.
@@ -174,6 +184,13 @@ impl Net {
             (*deliver)(Inbound::Http { id, result: Some(result) });
         });
     }
+
+    /// Streams `remote_path` from the Talaria plugin's `/api/plugins/talaria/file` endpoint into
+    /// `dest` (blocking — call from a worker thread), reusing the connection's auth and Cloudflare
+    /// Access headers.
+    pub fn download_file(&self, remote_path: &str, dest: &Path, progress: impl FnMut(u8)) -> Result<DownloadMeta, String> {
+        self.http.download_file(remote_path, dest, progress)
+    }
 }
 
 /// REST calls with the connection's credential: the session token as `X-Hermes-Session-Token`,
@@ -188,6 +205,72 @@ fn agent() -> ureq::Agent {
     // No redirects: the API answers in place, and Cloudflare Access's redirect to its sign-in
     // page has to surface as a refusal rather than be followed to an HTML page.
     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).max_redirects(0).build().into()
+}
+
+fn download_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into()
+}
+
+fn header_filename(cd: &str) -> Option<String> {
+    // Prefer RFC 5987 `filename*=UTF-8''...` over `filename="..."`.
+    for part in cd.split(';').map(str::trim) {
+        if let Some(rest) = part.strip_prefix("filename*=") {
+            let val = rest.trim().trim_matches('"');
+            let encoded = val.split_once("''").map_or(val, |(_, e)| e).replace('+', "%2B");
+            if let Ok(decoded) = url::form_urlencoded::parse(format!("f={encoded}").as_bytes())
+                .next()
+                .map(|(_, v)| v.into_owned())
+                .ok_or(())
+                && !decoded.is_empty()
+            {
+                return Some(decoded);
+            }
+        }
+    }
+    for part in cd.split(';').map(str::trim) {
+        if let Some(rest) = part.strip_prefix("filename=") {
+            let val = rest.trim().trim_matches('"');
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn fallback_filename(remote_path: &str) -> String {
+    remote_path
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download")
+        .to_owned()
+}
+
+/// Strips path separators and control characters so a server-supplied filename can never escape
+/// the destination directory.
+pub fn sanitize_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() { "download".into() } else { trimmed.to_owned() }
 }
 
 impl Http {
@@ -244,6 +327,103 @@ impl Http {
             return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
         }
         Err("sign-in expired".into())
+    }
+
+    fn download_file(&self, remote_path: &str, dest: &Path, mut progress: impl FnMut(u8)) -> Result<DownloadMeta, String> {
+        let t = self.target.lock().unwrap().clone().ok_or("Not connected to Hermes")?;
+        let base = t.base.trim().trim_end_matches('/').to_owned();
+        let mut url = url::Url::parse(&format!("{base}/api/plugins/talaria/file"))
+            .map_err(|e| format!("bad backend URL: {e}"))?;
+        url.query_pairs_mut().append_pair("path", remote_path);
+        let access = t.access.as_ref();
+        for attempt in 0..2 {
+            let (name, value) = match &t.auth {
+                Auth::Token(token) => ("X-Hermes-Session-Token", token.clone()),
+                Auth::Password { username, password } => ("Cookie", self.cookie(&base, access, username, password, attempt > 0)?),
+            };
+            let mut resp = with_access(download_agent().get(url.as_str()), access)
+                .header(name, &value)
+                .call()
+                .map_err(|e| e.to_string())?;
+            if let Some(e) = refused(&resp, access) {
+                return Err(e);
+            }
+            let status = resp.status().as_u16();
+            if status == 401 && attempt == 0 && matches!(t.auth, Auth::Password { .. }) {
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                let mut err_buf = Vec::new();
+                let _ = resp.body_mut().as_reader().take(4096).read_to_end(&mut err_buf);
+                let text = String::from_utf8_lossy(&err_buf);
+                let detail = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("detail").map(|d| d.as_str().map(str::to_owned).unwrap_or_else(|| d.to_string())))
+                    .unwrap_or_default();
+                if status == 404 && (detail.is_empty() || detail.eq_ignore_ascii_case("Not Found")) {
+                    return Err("Update or install the Talaria plugin on Hermes to download files".into());
+                }
+                return Err(if detail.is_empty() { format!("HTTP {status}") } else { detail });
+            }
+
+            let filename = resp
+                .headers()
+                .get("content-disposition")
+                .and_then(|v| v.to_str().ok())
+                .and_then(header_filename)
+                .unwrap_or_else(|| fallback_filename(remote_path));
+            let filename = sanitize_filename(&filename);
+            let mime = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let total = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't create download folder: {e}"))?;
+            }
+            let mut out = std::fs::File::create(dest).map_err(|e| format!("Couldn't create file: {e}"))?;
+            let mut reader = resp.body_mut().as_reader();
+            let mut buf = [0u8; 32 * 1024];
+            let (mut done, mut last_pct) = (0u64, 0u8);
+            let copy = loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => {
+                        if let Err(e) = out.write_all(&buf[..n]) {
+                            break Err(format!("Write failed: {e}"));
+                        }
+                        done += n as u64;
+                        if total > 0 {
+                            let pct = ((done.saturating_mul(100)) / total).min(100) as u8;
+                            if pct != last_pct {
+                                last_pct = pct;
+                                progress(pct);
+                            }
+                        }
+                    }
+                    Err(e) => break Err(format!("Download interrupted: {e}")),
+                }
+            };
+            let flush = out.flush().map_err(|e| format!("Write failed: {e}"));
+            drop(out);
+            if let Err(e) = copy.and(flush) {
+                let _ = std::fs::remove_file(dest);
+                return Err(e);
+            }
+            return Ok(DownloadMeta { filename, mime, bytes: done });
+        }
+        Err("Sign-in expired".into())
     }
 }
 
@@ -482,4 +662,91 @@ fn mint_ticket(http: &Http, base: &str, access: Option<&Access>, username: &str,
         }
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    #[test]
+    fn sanitize_and_parse_filenames() {
+        assert_eq!(header_filename(r#"attachment; filename="my report.pdf""#).as_deref(), Some("my report.pdf"));
+        assert_eq!(
+            header_filename(r#"attachment; filename="fallback.pdf"; filename*=UTF-8''a%2Bb%20c.pdf"#).as_deref(),
+            Some("a+b c.pdf")
+        );
+        assert_eq!(sanitize_filename("../evil/../../secret:name?.txt"), "secret_name_.txt");
+        assert_eq!(sanitize_filename("..."), "download");
+    }
+
+    #[test]
+    fn download_file_streams_with_auth_and_handles_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut token = String::new();
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("x-hermes-session-token")
+                    {
+                        token = v.trim().to_owned();
+                    }
+                }
+                assert_eq!(token, "tok-123");
+                if req_line.contains("missing.txt") {
+                    let body = br#"{"detail":"Not Found"}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(body).unwrap();
+                } else {
+                    assert!(req_line.starts_with("GET /api/plugins/talaria/file?path=%2Ftmp%2Fmy+report.pdf HTTP/1.1"));
+                    let body = b"PDF-BYTES-12345";
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"my report.pdf\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(body).unwrap();
+                }
+            }
+        });
+
+        let http = Http::default();
+        http.set(Some(Target {
+            base: format!("http://{addr}"),
+            auth: Auth::Token("tok-123".into()),
+            access: None,
+        }));
+        let dest = std::env::temp_dir().join(format!("talaria-dl-test-{}.part", std::process::id()));
+        let mut saw_pct = Vec::new();
+        let meta = http.download_file("/tmp/my report.pdf", &dest, |p| saw_pct.push(p)).unwrap();
+        assert_eq!(meta.filename, "my report.pdf");
+        assert_eq!(meta.mime, "application/pdf");
+        assert_eq!(meta.bytes, 15);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"PDF-BYTES-12345");
+        assert_eq!(saw_pct.last().copied(), Some(100));
+        let _ = std::fs::remove_file(&dest);
+
+        let err = http.download_file("/tmp/missing.txt", &dest, |_| {}).unwrap_err();
+        assert!(err.contains("Talaria plugin"), "expected plugin update hint, got: {err}");
+        assert!(!dest.exists());
+        server.join().unwrap();
+    }
 }
