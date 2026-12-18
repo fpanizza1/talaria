@@ -746,7 +746,7 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1, "approval.respond");
         assert_eq!(sent[0].2, json!({"session_id": "s1", "execution_generation": 5,
-            "prompt_id": "p-1", "response": {"choice": "once"}}));
+            "prompt_id": "p-1", "choice": "once"}));
         // The settled event closes the card once, wherever its answer came from.
         rt.update(|s, _| feed(s, json!({"jsonrpc": "2.0", "method": "event", "params": {
             "type": "approval.settled", "session_id": "s1",
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1, "clarify.respond");
         assert_eq!(sent[0].2, json!({"session_id": "s1", "execution_generation": 6,
-            "prompt_id": "q-1", "response": {"answer": "staging"}}));
+            "prompt_id": "q-1", "answer": "staging"}));
     }
 
     #[test]
@@ -1510,5 +1510,153 @@ mod tests {
         settle(&mut rt);
         assert!(rt.find("update").is_some(), "Talaria update card on screen");
         assert!(rt.find("hermes-update").is_some(), "Hermes update card on screen");
+    }
+
+    #[test]
+    fn the_session_socket_archives_with_a_fenced_mutation_and_learns_from_unknown_method() {
+        let mut rt = desktop(connected);
+        // Before any chat is opened (`canonical` is still false): falls back from `session.archive`
+        // to `session.mutate`, then retries once with the revision named on `revision_conflict`.
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.set_archived("s2", true));
+        let sent = calls(&rt, from);
+        assert_eq!(sent[0].1, "session.archive");
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": sent[0].0,
+                "error": {"code": -32601, "message": "unknown method session.archive", "data": {"reason": "unknown_method"}}})));
+        });
+        let after_fallback = calls(&rt, from + 1);
+        assert_eq!(after_fallback[0].1, "session.mutate");
+        assert_eq!(after_fallback[0].2["session_id"], "s2");
+        assert_eq!(after_fallback[0].2["operation"], "archive");
+        assert_eq!(after_fallback[0].2["payload"], json!({"archived": true}));
+        assert_eq!(after_fallback[0].2["expected_revision"], 0);
+        assert!(after_fallback[0].2.get("expected_generation").is_none());
+        let first_req = after_fallback[0].2["request_id"].as_str().unwrap().to_owned();
+        assert!(!first_req.is_empty());
+
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": after_fallback[0].0,
+                "error": {"code": 4001, "message": "revision_conflict", "data": {"reason": "revision_conflict", "revision": 4}}})));
+        });
+        let retry = calls(&rt, from + 2);
+        assert_eq!(retry[0].1, "session.mutate");
+        assert_eq!(retry[0].2["expected_revision"], 4);
+        assert_ne!(retry[0].2["request_id"].as_str().unwrap(), first_req);
+        answer(&mut rt, retry[0].0, json!({"session_id": "s2", "operation": "archive", "revision": 5, "archived": true}));
+        assert!(rt.state.h.toast.as_ref().is_some_and(|t| !t.error), "no error toast after fallback and retry");
+
+        // Now that the socket is known to be canonical, restoring goes straight to `session.mutate`.
+        let from2 = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.set_archived("s2", false));
+        let restore = calls(&rt, from2);
+        assert_eq!(restore[0].1, "session.mutate");
+        assert_eq!(restore[0].2["payload"], json!({"archived": false}));
+    }
+
+    #[test]
+    fn archiving_open_chat_on_session_socket_tracks_revision_and_surfaces_real_errors() {
+        let mut rt = desktop(connected);
+        rt.update(|s, _| s.open(Some("s1".into())));
+        let resume = rt.state.h.sent.iter().rev().find(|f| f["method"] == "session.resume").unwrap()["id"].as_u64().unwrap();
+        answer(&mut rt, resume, json!({"session_id": "s1", "subscription_id": "sub-1", "revision": 3, "execution_generation": 1, "messages": []}));
+
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.set_archived("s1", true));
+        let sent = calls(&rt, from);
+        assert_eq!(sent[0].1, "session.mutate");
+        assert_eq!(sent[0].2["expected_revision"], 3);
+        answer(&mut rt, sent[0].0, json!({"session_id": "s1", "operation": "archive", "revision": 4, "archived": true}));
+
+        // Restoring uses the updated revision (4) right away.
+        let from2 = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.set_archived("s1", false));
+        let restore = calls(&rt, from2);
+        assert_eq!(restore[0].1, "session.mutate");
+        assert_eq!(restore[0].2["expected_revision"], 4);
+
+        // A genuine refusal surfaces an error toast instead of retrying.
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": restore[0].0,
+                "error": {"code": 4003, "message": "permission_denied", "data": {"reason": "permission_denied"}}})));
+        });
+        let toast = rt.state.h.toast.as_ref().expect("error toast");
+        assert!(toast.error && toast.text.contains("permission_denied"), "toast: {:?}", toast.text);
+    }
+
+    #[test]
+    fn the_session_socket_renames_with_a_fenced_mutation_and_learns_from_lazy_refusal() {
+        let mut rt = desktop(connected);
+        // Before any chat is opened (`canonical` is still false): `session.resume` with `lazy` is
+        // refused by Hermes 1.0 -> falls back to `session.mutate` operation `rename`, then retries
+        // once with the revision named on `revision_conflict`.
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.rename("s2", "Weekly groceries"));
+        let sent = calls(&rt, from);
+        assert_eq!(sent[0].1, "session.resume");
+        assert_eq!(sent[0].2["lazy"], true);
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": sent[0].0,
+                "error": {"code": 4001, "message": "invalid_params", "data": {"reason": "invalid_params", "fields": ["lazy"]}}})));
+        });
+        let mutate = calls(&rt, from + 1);
+        assert_eq!(mutate[0].1, "session.mutate");
+        assert_eq!(mutate[0].2["session_id"], "s2");
+        assert_eq!(mutate[0].2["operation"], "rename");
+        assert_eq!(mutate[0].2["payload"], json!({"title": "Weekly groceries"}));
+        assert_eq!(mutate[0].2["expected_revision"], 0);
+
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": mutate[0].0,
+                "error": {"code": 4001, "message": "revision_conflict", "data": {"reason": "revision_conflict", "revision": 2}}})));
+        });
+        let retry = calls(&rt, from + 2);
+        assert_eq!(retry[0].1, "session.mutate");
+        assert_eq!(retry[0].2["expected_revision"], 2);
+        answer(&mut rt, retry[0].0, json!({"session_id": "s2", "operation": "rename", "revision": 3, "title": "Weekly groceries"}));
+        assert_eq!(rt.state.h.row("s2").map(|r| r.title.as_str()), Some("Weekly groceries"));
+        assert!(rt.state.h.toast.is_none());
+
+        // Subsequent renames go straight to `session.mutate`.
+        let from2 = rt.state.h.sent.len();
+        rt.update(|s, _| s.h.rename("s2", "Groceries"));
+        let next = calls(&rt, from2);
+        assert_eq!(next[0].1, "session.mutate");
+        assert_eq!(next[0].2["operation"], "rename");
+        assert_eq!(next[0].2["payload"], json!({"title": "Groceries"}));
+    }
+
+    #[test]
+    fn desktop_chat_pane_click_and_window_refocus_focus_the_composer() {
+        let mut rt = desktop(demo);
+        rt.update(|s, _| s.composer.focused = false);
+        settle(&mut rt);
+        assert!(!rt.state.composer.focused);
+
+        // Clicking empty space in the chat pane focuses the composer.
+        let ([x, y, w, h], _) = rt.presented("chat-pane").expect("chat-pane on screen");
+        let (cx, cy) = (x + w - 16.0, y + h * 0.4);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        settle(&mut rt);
+        assert!(rt.state.composer.focused, "clicking the chat pane focuses the composer");
+
+        // Refocusing the window returns focus to the composer when no other field holds it.
+        rt.update(|s, _| {
+            s.composer.focused = false;
+            s.on_window_focus(false);
+            s.on_window_focus(true);
+        });
+        assert!(rt.state.composer.focused, "refocusing the window focuses the composer");
+
+        // Refocusing the window does not steal focus from the sidebar search box.
+        rt.update(|s, _| {
+            s.composer.focused = false;
+            s.filter.focused = true;
+            s.on_window_focus(false);
+            s.on_window_focus(true);
+        });
+        assert!(!rt.state.composer.focused, "sidebar search keeps focus on window refocus");
+        assert!(rt.state.filter.focused);
     }
 }

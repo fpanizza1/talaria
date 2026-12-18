@@ -489,10 +489,12 @@ enum Pending {
     Submit { chat: String, text: String, typed: String },
     /// The Stop of a chat's turn.
     Stop,
-    /// A lightweight resume (no history) so a chat that isn't open can be renamed.
+    /// A lightweight resume (no history) so a chat that isn't open can be renamed (TUI sidecar).
     TitleResume { id: String, title: String },
-    Title(String),
-    Archive { archived: bool },
+    /// `session.title` on the TUI sidecar, or `session.mutate` operation `rename` on Hermes 1.0.
+    Title { id: String, title: String, via_mutate: bool, retried: bool },
+    /// `session.archive` on the TUI sidecar, or `session.mutate` operation `archive` on Hermes 1.0.
+    Archive { id: String, archived: bool, via_mutate: bool, retried: bool },
     Search(String),
     ModelOptions,
     /// `config.set model` for a chat: what it was before (to undo a refusal), and whether the
@@ -1372,7 +1374,7 @@ impl Hermes {
                 self.call(
                     "approval.respond",
                     json!({"session_id": rt, "execution_generation": generation,
-                        "prompt_id": prompt_id, "response": {"choice": choice}}),
+                        "prompt_id": prompt_id, "choice": choice}),
                     Pending::Ignore,
                 );
             }
@@ -1396,7 +1398,7 @@ impl Hermes {
                     self.call(
                         "clarify.respond",
                         json!({"session_id": rt, "execution_generation": generation,
-                            "prompt_id": prompt_id, "response": {"answer": ""}}),
+                            "prompt_id": prompt_id, "answer": ""}),
                         Pending::Ignore,
                     );
                 }
@@ -1413,7 +1415,7 @@ impl Hermes {
                 self.call(
                     "clarify.respond",
                     json!({"session_id": rt, "execution_generation": generation,
-                        "prompt_id": prompt_id, "response": {"answer": first}}),
+                        "prompt_id": prompt_id, "answer": first}),
                     Pending::Ignore,
                 );
             }
@@ -1619,7 +1621,8 @@ impl Hermes {
         self.toast = Some(Toast { text: text.into(), error, undo_archive: None });
     }
 
-    /// Renames a chat: `session.title` on its live session, resuming it lightly first if needed.
+    /// Renames a chat: `session.mutate` operation `rename` on Hermes 1.0's session socket, or
+    /// `session.title` on older TUI sidecars (resuming it lightly first if needed).
     pub fn rename(&mut self, id: &str, title: &str) {
         let title = title.trim().to_owned();
         if title.is_empty() || self.row(id).is_some_and(|r| r.title == title) {
@@ -1628,10 +1631,26 @@ impl Hermes {
         if let Some(row) = self.sessions.iter_mut().find(|r| r.id == id).or_else(|| self.archived_sessions.iter_mut().find(|r| r.id == id)) {
             row.title = title.clone();
         }
+        self.send_rename(id, title, None, false);
+    }
+
+    fn send_rename(&mut self, id: &str, title: String, revision: Option<i64>, retried: bool) {
+        if self.canonical {
+            let expected_revision = revision.or_else(|| self.chats.get(id).and_then(|c| c.revision)).unwrap_or(0);
+            let params = json!({
+                "session_id": id,
+                "request_id": format!("talaria-{}-{}", self.conn_nonce, self.next_id),
+                "expected_revision": expected_revision,
+                "operation": "rename",
+                "payload": {"title": title},
+            });
+            self.call("session.mutate", params, Pending::Title { id: id.to_owned(), title, via_mutate: true, retried });
+            return;
+        }
         let rt = self.chats.get(id).and_then(|c| c.runtime_id.clone()).or_else(|| self.title_runtime.get(id).cloned());
         match rt {
             Some(rt) => {
-                self.call("session.title", json!({"session_id": rt, "title": title}), Pending::Title(id.to_owned()));
+                self.call("session.title", json!({"session_id": rt, "title": title}), Pending::Title { id: id.to_owned(), title, via_mutate: false, retried: false });
             }
             None => {
                 self.call(
@@ -1645,7 +1664,7 @@ impl Hermes {
 
     /// Archives (hides, keeping its messages) or restores a chat.
     pub fn set_archived(&mut self, id: &str, archived: bool) {
-        self.call("session.archive", json!({"session_id": id, "archived": archived}), Pending::Archive { archived });
+        self.send_archive(id, archived, None, false);
         if archived {
             let moved = self.sessions.iter().position(|r| r.id == id).map(|i| self.sessions.remove(i));
             let title = moved
@@ -1673,6 +1692,28 @@ impl Hermes {
                 }
             }
             self.toast = None;
+        }
+    }
+
+    /// Sends the archive/restore request: `session.mutate` operation `archive` on Hermes 1.0's
+    /// session socket, or `session.archive` on older TUI sidecars.
+    fn send_archive(&mut self, id: &str, archived: bool, revision: Option<i64>, retried: bool) {
+        if self.canonical {
+            let expected_revision = revision.or_else(|| self.chats.get(id).and_then(|c| c.revision)).unwrap_or(0);
+            let params = json!({
+                "session_id": id,
+                "request_id": format!("talaria-{}-{}", self.conn_nonce, self.next_id),
+                "expected_revision": expected_revision,
+                "operation": "archive",
+                "payload": {"archived": archived},
+            });
+            self.call("session.mutate", params, Pending::Archive { id: id.to_owned(), archived, via_mutate: true, retried });
+        } else {
+            self.call(
+                "session.archive",
+                json!({"session_id": id, "archived": archived}),
+                Pending::Archive { id: id.to_owned(), archived, via_mutate: false, retried: false },
+            );
         }
     }
 
@@ -2295,7 +2336,7 @@ impl Hermes {
                         chat.show_queued();
                         chat.running = chat.queued.iter().any(|q| !q.command);
                         chat.activity = chat.running.then(|| "Sending…".into());
-                        self.call("session.create", json!({}), Pending::Create);
+                        self.call("session.create", json!({"source": "tui"}), Pending::Create);
                     }
                 }
                 // The open chat, and any other with something left to send.
@@ -2527,13 +2568,24 @@ impl Hermes {
             Pending::TitleResume { id, title } => {
                 let rt = str_of(&r, "session_id");
                 if rt.is_empty() {
-                    return self.on_error(Pending::Title(id), "the backend didn't open the chat".into());
+                    return self.on_error(Pending::Title { id, title, via_mutate: false, retried: true }, "the backend didn't open the chat".into());
                 }
                 self.runtime.insert(rt.clone(), id.clone());
                 self.title_runtime.insert(id.clone(), rt.clone());
-                self.call("session.title", json!({"session_id": rt, "title": title}), Pending::Title(id));
+                if self.canonical {
+                    let rev = r.get("revision").and_then(Value::as_i64);
+                    if let (Some(rev), Some(c)) = (rev, self.chats.get_mut(&id)) {
+                        c.revision = Some(rev);
+                    }
+                    self.send_rename(&id, title, rev, false);
+                } else {
+                    self.call("session.title", json!({"session_id": rt, "title": title}), Pending::Title { id, title, via_mutate: false, retried: false });
+                }
             }
-            Pending::Title(id) => {
+            Pending::Title { id, .. } => {
+                if let (Some(rev), Some(c)) = (r.get("revision").and_then(Value::as_i64), self.chats.get_mut(&id)) {
+                    c.revision = Some(rev);
+                }
                 let title = str_of(&r, "title");
                 if let Some(row) = self
                     .sessions
@@ -2545,7 +2597,10 @@ impl Hermes {
                     row.title = title;
                 }
             }
-            Pending::Archive { .. } => {
+            Pending::Archive { id, .. } => {
+                if let (Some(rev), Some(c)) = (r.get("revision").and_then(Value::as_i64), self.chats.get_mut(&id)) {
+                    c.revision = Some(rev);
+                }
                 self.refresh_list();
                 self.refresh_archived();
             }
@@ -2986,11 +3041,49 @@ impl Hermes {
                 self.fork_failed(&fork, if busy { "Hermes is still working in it".into() } else { msg });
             }
             Pending::StopWork { chat, command, .. } => self.command_done(&chat, &command, format!("Couldn't stop the background work: {msg}"), true),
-            Pending::TitleResume { .. } | Pending::Title(_) => {
+            Pending::TitleResume { id, title } => {
+                // Hermes 1.0's `session.resume` rejects the legacy `lazy` key and handles renames
+                // directly via `session.mutate` operation `rename` without resuming.
+                if !self.canonical && msg.contains("lazy") {
+                    self.canonical = true;
+                    return self.send_rename(&id, title, None, false);
+                }
                 self.toast(format!("Couldn't rename: {msg}"), true);
                 self.refresh_list();
             }
-            Pending::Archive { archived, .. } => {
+            Pending::Title { id, title, via_mutate, retried } => {
+                if !via_mutate && is_unknown_method(&self.error_data, &msg) {
+                    self.canonical = true;
+                    return self.send_rename(&id, title, None, false);
+                }
+                if via_mutate && !retried {
+                    if let Some(rev) = self.error_data.get("revision").and_then(Value::as_i64) {
+                        if let Some(c) = self.chats.get_mut(&id) {
+                            c.revision = Some(rev);
+                        }
+                        return self.send_rename(&id, title, Some(rev), true);
+                    }
+                }
+                self.toast(format!("Couldn't rename: {msg}"), true);
+                self.refresh_list();
+            }
+            Pending::Archive { id, archived, via_mutate, retried } => {
+                // Hermes 1.0's session socket replaces `session.archive` with `session.mutate`
+                // operation `archive`: learn that here if no chat has been opened yet.
+                if !via_mutate && is_unknown_method(&self.error_data, &msg) {
+                    self.canonical = true;
+                    return self.send_archive(&id, archived, None, false);
+                }
+                // A stale revision (or an unopened chat whose revision wasn't known): the refusal
+                // carries the current revision, so resend once with it.
+                if via_mutate && !retried {
+                    if let Some(rev) = self.error_data.get("revision").and_then(Value::as_i64) {
+                        if let Some(c) = self.chats.get_mut(&id) {
+                            c.revision = Some(rev);
+                        }
+                        return self.send_archive(&id, archived, Some(rev), true);
+                    }
+                }
                 self.toast(format!("Couldn't {} the chat: {msg}", if archived { "archive" } else { "restore" }), true);
                 self.refresh_list();
                 self.refresh_archived();
@@ -3526,6 +3619,11 @@ fn error_text(err: &Value) -> String {
         msg = format!("{msg} ({})", extra.join("; "));
     }
     msg
+}
+
+fn is_unknown_method(data: &Value, msg: &str) -> bool {
+    data.get("reason").and_then(Value::as_str) == Some("unknown_method")
+        || msg.to_ascii_lowercase().contains("unknown method")
 }
 
 /// The gateway's bare `unsupported_command` (a terminal-only or client-side command, maybe with

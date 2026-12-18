@@ -455,6 +455,47 @@ impl State {
         self.save_cache();
     }
 
+    /// Whether a text field on the chat screen other than the composer has focus.
+    fn other_chat_field_focused(&self) -> bool {
+        self.filter.focused
+            || self.renaming.is_some()
+            || self.rename.focused
+            || self.edit.focused
+            || self.steer_edit.focused
+            || self.h.current().is_some_and(|c| {
+                c.items.iter().any(|item| match item {
+                    Item::Clarify(q) => q.outcome.is_none() && q.questions.iter().any(|qu| qu.answer.focused),
+                    _ => false,
+                })
+            })
+    }
+
+    /// Focuses the chat composer on desktop when the chat view is showing and no inline editor or
+    /// menu owns the pane.
+    fn focus_composer(&mut self) {
+        if cfg!(target_os = "android")
+            || self.page != Page::Chat
+            || (self.narrow.get() && self.list_open)
+            || self.editing.is_some()
+            || self.steer.is_some()
+            || self.menu.is_some()
+            || self.msg_menu.is_some()
+            || self.model_menu
+        {
+            return;
+        }
+        self.composer.focused = true;
+    }
+
+    /// Tracks native window focus and, on desktop, returns focus to the composer when the window
+    /// comes back to the front without another text field holding it.
+    pub(crate) fn on_window_focus(&mut self, focused: bool) {
+        self.window_focused = Some(focused);
+        if focused && !self.other_chat_field_focused() {
+            self.focus_composer();
+        }
+    }
+
     pub(crate) fn on_inbound(&mut self, ev: net::Inbound) -> bool {
         let changed = self.h.on_inbound(ev);
         if let Some((title, detail, error)) = self.h.flash.take() {
@@ -1916,9 +1957,18 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         .child(bar);
 
     col()
+        .key("chat-pane")
         .w_full()
         .h_full()
         .min_h(0.0)
+        .cursor(rune::Cursor::Default)
+        // Clicking the chat pane on desktop returns focus to the composer (skipping touch taps
+        // and multi-clicks that select a word or line; drag-selections suppress the press).
+        .on_background_press(|s: &mut State, tx: &mut Tx| {
+            if !tx.touch_tap() && tx.press_clicks() <= 1 {
+                s.focus_composer();
+            }
+        })
         .child(transcript)
         .child(
             row().w_full().justify_center().px(side).pb(16.0).pt(4.0).child(
@@ -3765,7 +3815,7 @@ pub fn run() {
     })
     .on_ready(move |_| handle.update(|s, _| s.connect()))
     // Native focus is the honest answer to "is the person looking at the app".
-    .on_focus(|s: &mut State, focused: bool, _| s.window_focused = Some(focused))
+    .on_focus(|s: &mut State, focused: bool, _| s.on_window_focus(focused))
     .run();
 }
 
