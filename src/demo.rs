@@ -425,16 +425,19 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime, TouchPhase};
 
-    /// A phone: its size and density, system bars, and a finished chat.
-    fn phone() -> Runtime<State> {
+    /// A phone: its size and density, system bars, and a scene.
+    fn phone_on(scene: fn(&mut State)) -> Runtime<State> {
         let net = crate::net::Net::start(|_| {});
         let mut rt = Runtime::new(crate::new_state(net, crate::config::Config::default()), crate::view, (393.0, 873.0), Env::new(true, 2.75));
         rt.set_touch_controls(true);
         rt.set_safe_area([28.0, 0.0, 24.0, 0.0]);
-        exchanges(&mut rt.state);
+        scene(&mut rt.state);
         settle(&mut rt);
         rt
     }
+
+    /// A phone: its size and density, system bars, and a finished chat.
+    fn phone() -> Runtime<State> { phone_on(exchanges) }
 
     fn settle(rt: &mut Runtime<State>) {
         for _ in 0..5 {
@@ -499,10 +502,7 @@ mod tests {
     /// Typing `/mo` lists the completions over the composer; a tap on one puts it in.
     #[test]
     fn slash_completion_tap_fills_the_composer() {
-        let mut rt = phone();
-        slash(&mut rt.state);
-        rt.invalidate();
-        settle(&mut rt);
+        let mut rt = phone_on(slash);
         let (_, list_y) = at(&rt, "slash/0");
         let (_, composer_y) = at(&rt, "composer");
         assert!(list_y < composer_y, "the list sits above the composer");

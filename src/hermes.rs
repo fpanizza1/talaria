@@ -6,7 +6,7 @@
 //! and are routed by the *runtime* session id that `session.resume` / `session.create` hand out;
 //! `runtime` maps those back to the stored ids the session list uses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rune::TextEdit;
 use serde_json::{Value, json};
@@ -717,6 +717,7 @@ pub struct Hermes {
     pub archived_sessions: Vec<SessionRow>,
     pub archived_loaded: bool,
     pub archived_loading: bool,
+    archived_dirty: bool,
     /// Each chat's last real activity (Unix seconds): its last message, or a turn seen here.
     activity: HashMap<String, f64>,
     /// Message counts at the last listing, to notice chats that got new messages.
@@ -727,6 +728,9 @@ pub struct Hermes {
     pub selected: Option<String>,
     list_inflight: bool,
     list_dirty: bool,
+    /// Chats created, forked or resumed while a `session.list` pair (`live` then `stored`) was
+    /// in flight: kept across that stale response until the follow-up `list_dirty` refresh lands.
+    list_keep: HashSet<String>,
     /// The backend predates Hermes 1.0's session listing (no `scope`): list with the old params.
     list_legacy: bool,
     /// The list call just failed once and was resent in the other format.
@@ -927,6 +931,7 @@ impl Hermes {
             archived_sessions: Vec::new(),
             archived_loaded: false,
             archived_loading: false,
+            archived_dirty: false,
             activity: HashMap::new(),
             seen_counts: HashMap::new(),
             listed_once: false,
@@ -935,6 +940,7 @@ impl Hermes {
             selected: None,
             list_inflight: false,
             list_dirty: false,
+            list_keep: HashSet::new(),
             list_legacy: false,
             list_retried: false,
             canonical: false,
@@ -1012,7 +1018,11 @@ impl Hermes {
 
     /// Loads archived chats from `/api/sessions?archived=only` (100 per page, up to 300).
     pub fn refresh_archived(&mut self) {
-        if self.conn != Conn::Connected || self.archived_loading {
+        if self.conn != Conn::Connected {
+            return;
+        }
+        if self.archived_loading {
+            self.archived_dirty = true;
             return;
         }
         self.archived_loading = true;
@@ -1069,6 +1079,13 @@ impl Hermes {
         if let Some(chat) = self.chats.get_mut(id) {
             chat.loading = true;
         }
+        // Resuming promotes a stored chat to live on Hermes 1.0: if a `live` -> `stored` listing
+        // is already in flight, this chat can slip between the two calls, so keep it across that
+        // response and schedule a fresh listing right after.
+        if self.list_inflight {
+            self.list_dirty = true;
+            self.list_keep.insert(id.to_owned());
+        }
         self.call("session.resume", json!({"session_id": id}), Pending::Resume(id.to_owned()));
     }
 
@@ -1111,6 +1128,9 @@ impl Hermes {
             // Name our launch label: Hermes 1.0 otherwise files an app chat as `cli`, the same
             // as a terminal session (the plugin's reply pushes key on this label).
             if !self.pending.values().any(|p| matches!(p, Pending::Create)) && self.conn == Conn::Connected {
+                if self.list_inflight {
+                    self.list_dirty = true;
+                }
                 self.call("session.create", json!({"source": "tui"}), Pending::Create);
             }
         } else if !chat.loading {
@@ -1597,6 +1617,10 @@ impl Hermes {
         self.sessions.retain(|s| s.id != stored);
         self.sessions.insert(0, SessionRow { id: stored.clone(), title, preview, source, started_at: now(), message_count });
         self.activity.insert(stored.clone(), now());
+        if self.list_inflight {
+            self.list_dirty = true;
+            self.list_keep.insert(stored.clone());
+        }
         if let Some(command) = &fork.command {
             self.command_done(&fork.parent, command, "Forked into a new chat".into(), false);
         }
@@ -1666,6 +1690,7 @@ impl Hermes {
     pub fn set_archived(&mut self, id: &str, archived: bool) {
         self.send_archive(id, archived, None, false);
         if archived {
+            self.list_keep.remove(id);
             let moved = self.sessions.iter().position(|r| r.id == id).map(|i| self.sessions.remove(i));
             let title = moved
                 .as_ref()
@@ -2298,6 +2323,8 @@ impl Hermes {
                 self.canonical = false;
                 self.conn_nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
                 self.list_inflight = false;
+                self.list_dirty = false;
+                self.list_keep.clear();
                 // A new socket has no live sessions attached: every chat resumes again.
                 self.runtime.clear();
                 self.title_runtime.clear();
@@ -2318,17 +2345,9 @@ impl Hermes {
                 }
                 self.call("client.capabilities", json!({"server_requests": true}), Pending::Ignore);
                 self.register_push();
-                self.refresh_list();
-                self.load_activity(0);
-                self.models.loading = false;
-                self.load_models();
-                self.hermes_update_checking = false;
-                if self.hermes_update.busy() {
-                    self.hermes_update_poll(0);
-                } else {
-                    self.check_hermes_update();
-                }
-                self.archived_loading = false;
+                // Resume or create before listing: Hermes 1.0 excludes live chats from
+                // `scope: "stored"`, so sending `session.resume` after `session.list(live)` lets
+                // a cached/reopened chat slip between the `live` and `stored` calls and disappear.
                 if creating {
                     // The new chat's first message still waits for it.
                     if let Some(chat) = self.chats.get_mut(DRAFT).filter(|c| !c.queued.is_empty()) {
@@ -2345,6 +2364,18 @@ impl Hermes {
                 for id in resume {
                     self.resume(&id);
                 }
+                self.refresh_list();
+                self.load_activity(0);
+                self.models.loading = false;
+                self.load_models();
+                self.hermes_update_checking = false;
+                if self.hermes_update.busy() {
+                    self.hermes_update_poll(0);
+                } else {
+                    self.check_hermes_update();
+                }
+                self.archived_loading = false;
+                self.archived_dirty = false;
                 if self.cron.loaded {
                     self.cron_refresh();
                 }
@@ -2474,21 +2505,54 @@ impl Hermes {
                 self.listed_once = true;
                 self.list_seq += 1;
                 rows.extend(r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default());
-                let mut seen = std::collections::HashSet::new();
-                self.sessions = rows
-                    .iter()
-                    .filter(|row| seen.insert(str_of(row, "id")))
-                    .filter_map(|row| {
-                        Some(SessionRow {
-                            id: row.get("id")?.as_str()?.to_owned(),
-                            title: str_of(row, "title"),
-                            preview: str_of(row, "preview"),
-                            source: str_of(row, "source"),
-                            started_at: row.get("started_at").and_then(Value::as_f64).unwrap_or(0.0),
-                            message_count: row.get("message_count").and_then(Value::as_u64).unwrap_or(0),
-                        })
-                    })
-                    .collect();
+                let prev_sessions = std::mem::take(&mut self.sessions);
+                let keep = std::mem::take(&mut self.list_keep);
+                let mut by_id: HashMap<String, usize> = HashMap::new();
+                let mut sessions: Vec<SessionRow> = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let Some(id) = non_empty(str_of(row, "id")).or_else(|| non_empty(str_of(row, "stored_session_id"))) else {
+                        continue;
+                    };
+                    if let Some(t) = row.get("last_activity_at").and_then(Value::as_f64).filter(|t| *t > 0.0) {
+                        let e = self.activity.entry(id.clone()).or_insert(t);
+                        *e = e.max(t);
+                    }
+                    let title = str_of(row, "title");
+                    let preview = non_empty(str_of(row, "preview"))
+                        .or_else(|| non_empty(str_of(row, "first_message")))
+                        .unwrap_or_default();
+                    let source = str_of(row, "source");
+                    let started_at = row.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
+                    let message_count = row.get("message_count").and_then(Value::as_u64).unwrap_or(0);
+                    if let Some(&idx) = by_id.get(&id) {
+                        // A chat in both `live` and `stored`: merge so a sparser live row never
+                        // clobbers the stored row's title, preview, timestamp or message count.
+                        let existing = &mut sessions[idx];
+                        if existing.title.trim().is_empty() && !title.trim().is_empty() {
+                            existing.title = title;
+                        }
+                        if existing.preview.trim().is_empty() && !preview.trim().is_empty() {
+                            existing.preview = preview;
+                        }
+                        if existing.source.trim().is_empty() && !source.trim().is_empty() {
+                            existing.source = source;
+                        }
+                        existing.started_at = existing.started_at.max(started_at);
+                        existing.message_count = existing.message_count.max(message_count);
+                    } else {
+                        by_id.insert(id.clone(), sessions.len());
+                        sessions.push(SessionRow { id, title, preview, source, started_at, message_count });
+                    }
+                }
+                if !keep.is_empty() {
+                    for row in prev_sessions {
+                        if keep.contains(&row.id) && !by_id.contains_key(&row.id) && !self.is_archived(&row.id) {
+                            by_id.insert(row.id.clone(), sessions.len());
+                            sessions.push(row);
+                        }
+                    }
+                }
+                self.sessions = sessions;
                 // A chat counts as active when its message count grows, not when someone opens it.
                 let now = now();
                 for row in &self.sessions {
@@ -2555,6 +2619,10 @@ impl Hermes {
                 self.sessions.retain(|s| s.id != stored);
                 self.sessions.insert(0, SessionRow { id: stored.clone(), title: String::new(), preview: first, source: "gui".into(), started_at: now(), message_count: 0 });
                 self.activity.insert(stored.clone(), now());
+                if self.list_inflight {
+                    self.list_dirty = true;
+                    self.list_keep.insert(stored.clone());
+                }
                 self.cache_dirty = true;
                 if self.selected.is_none() {
                     self.selected = Some(stored.clone());
@@ -2649,6 +2717,10 @@ impl Hermes {
                 } else {
                     self.archived_loading = false;
                     self.archived_loaded = true;
+                    if self.archived_dirty {
+                        self.archived_dirty = false;
+                        self.refresh_archived();
+                    }
                 }
             }
             Pending::ModelOptions => {
@@ -3092,6 +3164,7 @@ impl Hermes {
             Pending::ArchivedList(_) => {
                 self.archived_loading = false;
                 self.archived_loaded = true;
+                self.archived_dirty = false;
             }
             Pending::ModelOptions => {
                 self.models.loading = false;
@@ -3897,5 +3970,126 @@ mod tests {
         assert!(!h.is_archived("s1"));
         assert_eq!(h.sessions.len(), 2);
         assert!(h.archived_sessions.is_empty());
+    }
+
+    fn reply(h: &mut Hermes, id: u64, result: Value) {
+        h.on_inbound(Inbound::Frame(json!({"jsonrpc": "2.0", "id": id, "result": result})));
+    }
+
+    #[test]
+    fn connect_resumes_selected_chat_before_listing_live_sessions() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.sessions = vec![
+            SessionRow { id: "recent".into(), title: "Most recent".into(), preview: String::new(), source: "tui".into(), started_at: 200.0, message_count: 4 },
+        ];
+        h.select(Some("recent".into()));
+
+        h.on_inbound(Inbound::Connected);
+        let methods: Vec<&str> = h.sent.iter().filter_map(|f| f["method"].as_str()).collect();
+        let resume_pos = methods.iter().position(|&m| m == "session.resume").expect("session.resume sent");
+        let list_pos = methods.iter().position(|&m| m == "session.list").expect("session.list sent");
+        assert!(resume_pos < list_pos, "session.resume must go out before session.list(live): {methods:?}");
+    }
+
+    #[test]
+    fn resuming_during_inflight_list_keeps_chat_and_refreshes_again() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.conn = Conn::Connected;
+        h.sessions = vec![
+            SessionRow { id: "s1".into(), title: "Most recent".into(), preview: String::new(), source: "tui".into(), started_at: 200.0, message_count: 4 },
+            SessionRow { id: "s2".into(), title: "Older".into(), preview: String::new(), source: "tui".into(), started_at: 100.0, message_count: 2 },
+        ];
+        h.archived_loaded = true;
+
+        h.refresh_list();
+        let live_id = h.last_id();
+        // User opens s1 while `session.list(live)` is on the wire: on Hermes 1.0, s1 wasn't in
+        // `live` yet and won't be in `stored` once resumed.
+        h.select(Some("s1".into()));
+
+        reply(&mut h, live_id, json!({"sessions": []}));
+        let stored_id = h.last_id();
+        reply(&mut h, stored_id, json!({"sessions": [{"id": "s2", "title": "Older", "source": "tui", "started_at": 100, "message_count": 2}]}));
+
+        assert!(h.row("s1").is_some(), "s1 stays visible across the stale live/stored response");
+        assert!(h.list_inflight, "a follow-up refresh_list was queued automatically");
+
+        // The follow-up listing now sees s1 in `live`.
+        let next_live = h.last_id();
+        reply(&mut h, next_live, json!({"sessions": [{"id": "s1", "title": "Most recent", "source": "tui", "started_at": 200, "message_count": 4}]}));
+        let next_stored = h.last_id();
+        reply(&mut h, next_stored, json!({"sessions": [{"id": "s2", "title": "Older", "source": "tui", "started_at": 100, "message_count": 2}]}));
+        assert_eq!(h.sessions.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["s1", "s2"]);
+        assert!(!h.list_inflight);
+    }
+
+    #[test]
+    fn creating_chat_during_inflight_list_keeps_new_chat_and_refreshes_again() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.conn = Conn::Connected;
+        h.archived_loaded = true;
+
+        h.refresh_list();
+        let live_id = h.last_id();
+        reply(&mut h, live_id, json!({"sessions": []}));
+        let stored_id = h.last_id();
+
+        h.select(None);
+        h.send("brand new question".into());
+        let create_id = h.sent.iter().rev().find(|f| f["method"] == "session.create").unwrap()["id"].as_u64().unwrap();
+        reply(&mut h, create_id, json!({"session_id": "new-1", "stored_session_id": "new-1", "subscription_id": "sub-1"}));
+        assert!(h.row("new-1").is_some());
+
+        // The earlier `scope: "stored"` finishes without `new-1`.
+        reply(&mut h, stored_id, json!({"sessions": [{"id": "old-1", "title": "Old", "source": "tui", "started_at": 100, "message_count": 2}]}));
+        assert!(h.row("new-1").is_some(), "newly created chat survives an older inflight listing");
+        assert!(h.list_inflight, "a follow-up refresh_list was scheduled");
+    }
+
+    #[test]
+    fn live_and_stored_duplicates_merge_metadata_instead_of_clobbering() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.conn = Conn::Connected;
+        h.archived_loaded = true;
+
+        h.refresh_list();
+        let live_id = h.last_id();
+        reply(&mut h, live_id, json!({"sessions": [{"id": "s1", "title": "", "preview": "", "source": "", "started_at": 0, "message_count": 0}]}));
+        let stored_id = h.last_id();
+        reply(&mut h, stored_id, json!({"sessions": [{"id": "s1", "title": "Real title", "preview": "first prompt", "source": "tui", "started_at": 500, "message_count": 6}]}));
+
+        let row = h.row("s1").expect("merged row present");
+        assert_eq!(row.title, "Real title");
+        assert_eq!(row.preview, "first prompt");
+        assert_eq!(row.source, "tui");
+        assert_eq!(row.started_at, 500.0);
+        assert_eq!(row.message_count, 6);
+    }
+
+    #[test]
+    fn refresh_archived_queues_followup_when_already_loading() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.conn = Conn::Connected;
+
+        h.refresh_archived();
+        let first_req = h.last_id();
+        assert!(h.archived_loading);
+
+        // A second refresh arrives while the first HTTP request is still in flight.
+        h.refresh_archived();
+        assert!(h.archived_dirty);
+
+        h.on_inbound(Inbound::Http { id: first_req, result: Some(Ok(json!({"sessions": []}))) });
+        assert!(h.archived_loading, "queued archive refresh starts immediately after the first finishes");
+        assert!(!h.archived_dirty);
+
+        let second_req = h.last_id();
+        assert_ne!(second_req, first_req);
+        h.on_inbound(Inbound::Http {
+            id: second_req,
+            result: Some(Ok(json!({"sessions": [{"id": "a1", "title": "Archived chat", "source": "tui", "started_at": 300, "message_count": 2}]}))),
+        });
+        assert!(!h.archived_loading);
+        assert!(h.is_archived("a1"));
     }
 }

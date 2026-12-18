@@ -288,6 +288,9 @@ impl State {
             cache::clear(path);
         }
         self.h.sessions.clear();
+        self.h.archived_sessions.clear();
+        self.h.archived_loaded = false;
+        self.h.archived_loading = false;
         self.h.chats.clear();
         self.h.selected = None;
         self.h.listed_once = false;
@@ -761,6 +764,7 @@ enum Entry {
 fn is_empty_chat(s: &State, r: &hermes::SessionRow) -> bool {
     r.message_count == 0
         && r.title.trim().is_empty()
+        && r.preview.trim().is_empty()
         && s.h.selected.as_deref() != Some(r.id.as_str())
         && s.h.chats.get(&r.id).is_none_or(|c| c.items.is_empty())
 }
