@@ -10,7 +10,7 @@ use crate::State;
 use crate::net::Inbound;
 
 pub const SCENES: &[(&str, fn(&mut State))] =
-    &[("demo", demo), ("archive", archive), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("market", market), ("progress", progress), ("attach", attach), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash), ("update", update), ("updating", updating), ("hermes-update", hermes_update), ("hermes-updating", hermes_updating)];
+    &[("demo", demo), ("archive", archive), ("settings", settings), ("search", search), ("rename", rename), ("cron", cron), ("skills", skills), ("market", market), ("progress", progress), ("attach", attach), ("models", models), ("idle", idle), ("list", list), ("draft", draft), ("edit", edit), ("rewind", rewind), ("menu", menu), ("fork", fork), ("ask", ask), ("table", table), ("slash", slash), ("system", system_messages), ("update", update), ("updating", updating), ("hermes-update", hermes_update), ("hermes-updating", hermes_updating)];
 
 fn feed(s: &mut State, v: Value) { s.h.on_inbound(Inbound::Frame(v)); }
 
@@ -186,6 +186,25 @@ fn table(s: &mut State) {
 
 The Iberia one is the best balance."},
     ], "info": {"model": "deepseek-flash", "provider": "deepseek"}}}));
+}
+
+/// A scheduled job run with a collapsed cron prompt, tool run, and background-process notice.
+fn system_messages(s: &mut State) {
+    connected(s);
+    s.list_open = false;
+    s.open(Some("c1".into()));
+    let id = s.h.last_id();
+    feed(
+        s,
+        json!({"jsonrpc": "2.0", "id": id, "result": {"session_id": "rt-c1", "messages": [
+            {"role": "user", "text": "[IMPORTANT: You are running as a scheduled cron job. There is no user present to answer questions.\n\nCheck disk space, run the nightly release build in /home/admin/Projects/talaria, and report the summary.]", "row_id": 1},
+            {"role": "tool", "name": "terminal", "context": "bash release.sh build"},
+            {"role": "tool", "name": "terminal", "context": "gh release view desktop-v0.4.20"},
+            {"role": "assistant", "text": "The build session is running in /home/admin/Projects/talaria. I will report the release URLs when it finishes.", "row_id": 2},
+            {"role": "user", "text": "[IMPORTANT: Background process proc_f0d9ea4279f2 completed normally (exit code 0).\nCommand: cd /home/admin/Projects/talaria && agy --dangerously-skip-permissions --effort high -p=\"Pull the latest changes from GitHub into this checkout (git pull --ff-only on main). Then build and publish the latest release, following release.sh in this repo.\"]", "row_id": 3},
+            {"role": "assistant", "text": "The background build finished cleanly and the release artifacts are ready.", "row_id": 4},
+        ], "info": {"model": "deepseek-flash", "provider": "deepseek"}}}),
+    );
 }
 
 fn archive(s: &mut State) {
@@ -1691,5 +1710,96 @@ mod tests {
         });
         assert!(!rt.state.composer.focused, "sidebar search keeps focus on window refocus");
         assert!(rt.state.filter.focused);
+    }
+
+    #[test]
+    fn system_message_classifier_recognizes_background_cron_and_notices() {
+        use crate::{notice_collapse_summary, system_message_summary};
+
+        let bg_ok = "[IMPORTANT: Background process proc_f0d9ea4279f2 completed normally (exit code 0).\nCommand: cd /home/admin/Projects/talaria && bash release.sh build]";
+        assert_eq!(system_message_summary(bg_ok, false, false).as_deref(), Some("Background process · completed"));
+
+        let bg_fail = "[IMPORTANT: Background process proc_1234 exited with exit code 1.\nCommand: bash release.sh publish NEW.md]";
+        assert_eq!(system_message_summary(bg_fail, false, false).as_deref(), Some("Background process · exit code 1"));
+
+        let bg_timeout = "[IMPORTANT: Background process proc_5678 timed out after 300s.\nCommand: cargo build]";
+        assert_eq!(system_message_summary(bg_timeout, false, false).as_deref(), Some("Background process · timed out"));
+
+        let cron_preamble = "[IMPORTANT: You are running as a scheduled cron job. There is no user present to answer questions.\n\nSummarize overnight alerts.]";
+        assert_eq!(system_message_summary(cron_preamble, true, true).as_deref(), Some("Scheduled job prompt"));
+        assert_eq!(system_message_summary(cron_preamble, false, false).as_deref(), Some("Scheduled job prompt"));
+
+        let cron_plain = "Check all production hosts, verify backup integrity across every mount point, and report any disk usage above 80%.";
+        assert_eq!(system_message_summary(cron_plain, true, true).as_deref(), Some("Scheduled job prompt"));
+        assert_eq!(system_message_summary(cron_plain, true, false), None, "follow-up messages in a cron chat stay normal bubbles");
+        assert_eq!(system_message_summary(cron_plain, false, true), None, "normal user messages stay normal bubbles");
+
+        let xml_sys = "<system-reminder>Context window is getting full; summarize before continuing.</system-reminder>";
+        assert_eq!(system_message_summary(xml_sys, false, false).as_deref(), Some("System message"));
+
+        // Short ordinary user messages never collapse.
+        assert_eq!(system_message_summary("why did the backup fail?", true, false), None);
+        assert_eq!(system_message_summary("[IMPORTANT: please check this]", false, false), None);
+
+        // Short notices stay inline; long notices collapse.
+        assert_eq!(notice_collapse_summary("Stopped"), None);
+        let long_notice = "Background worker diagnostic report:\nLine 2 of details\nLine 3 of details\nLine 4 of details";
+        assert_eq!(notice_collapse_summary(long_notice).as_deref(), Some("Background worker diagnostic report:"));
+    }
+
+    #[test]
+    fn long_system_messages_collapse_by_default_and_expand_on_press() {
+        let mut rt = desktop(system_messages);
+        // Append a long Notice and a normal follow-up user message to verify both paths together.
+        let long_notice = "Scheduled delivery summary:\nTarget: talaria\nDevices notified: 2\nFull audit log attached for inspection.";
+        rt.update(|s, _| {
+            let items = &mut s.h.chats.get_mut("c1").unwrap().items;
+            items.push(crate::hermes::Item::Notice(long_notice.into()));
+            items.push(crate::hermes::Item::User { text: "Thanks, looks good!".into(), row_id: None, files: Vec::new() });
+        });
+        settle(&mut rt);
+
+        // Collapsed by default: toggle buttons exist, cards do not, full body is hidden.
+        assert!(rt.presented("sys/c1/0/toggle").is_some(), "scheduled job prompt has expand control");
+        assert!(rt.presented("sys/c1/4/toggle").is_some(), "background process notice has expand control");
+        assert!(rt.presented("sys/c1/6/toggle").is_some(), "long notice has expand control");
+        assert!(rt.presented("sys/c1/0/card").is_none(), "scheduled job prompt collapsed by default");
+        assert!(rt.presented("sys/c1/4/card").is_none(), "background process notice collapsed by default");
+        assert!(rt.presented("sys/c1/6/card").is_none(), "long notice collapsed by default");
+        assert!(rt.presented("sys/c1/7/toggle").is_none(), "normal user follow-up is not collapsed");
+        // Tool run ('Worked · 2 steps') is also collapsed by default.
+        assert!(rt.presented("c1/1/toggle").is_some(), "Worked tool group has expand control");
+        assert!(rt.presented("c1/1/card").is_none(), "Worked tool group collapsed by default");
+
+        let body_text_shown = |rt: &Runtime<State>, needle: &str| {
+            rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(needle)))
+        };
+        assert!(!body_text_shown(&rt, "proc_f0d9ea4279f2"), "full background process body hidden while collapsed");
+        assert!(body_text_shown(&rt, "Background process · completed"), "concise summary visible while collapsed");
+        assert!(body_text_shown(&rt, "Scheduled job prompt"), "scheduled prompt summary visible while collapsed");
+        assert!(body_text_shown(&rt, "Thanks, looks good!"), "normal user message stays visible");
+
+        // Click the background process toggle to expand and reveal the full text.
+        let ([x, y, w, h], _) = rt.presented("sys/c1/4/toggle").expect("bg toggle rect");
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(rt.presented("sys/c1/4/card").is_some(), "background process card expands on click");
+        assert!(body_text_shown(&rt, "proc_f0d9ea4279f2"), "full background process text reachable when expanded");
+        assert!(body_text_shown(&rt, "following release.sh in this repo"), "end of full text reachable when expanded");
+
+        // Click again to collapse back (advance past the 0.16s collapse transition).
+        let ([x, y, w, h], _) = rt.presented("sys/c1/4/toggle").expect("bg toggle rect after expand");
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(!rt.state.open_tools.contains("sys/c1/4"), "second click removes sys/c1/4 from open_tools");
+        for _ in 0..15 {
+            rt.frame(0.016);
+        }
+        assert!(rt.presented("sys/c1/4/card").is_none(), "background process card collapses again on second click");
+        assert!(!body_text_shown(&rt, "proc_f0d9ea4279f2"), "full text hidden again after collapse");
+
+        // Expanding the long notice reveals its full text too.
+        let ([x, y, w, h], _) = rt.presented("sys/c1/6/toggle").expect("long notice toggle rect");
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(rt.presented("sys/c1/6/card").is_some(), "long notice card expands on click");
+        assert!(body_text_shown(&rt, "Full audit log attached"), "full notice text reachable when expanded");
     }
 }

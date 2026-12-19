@@ -123,7 +123,7 @@ pub(crate) struct State {
     msg_menu: Option<(String, usize, PointerPress)>,
     /// The message under the pointer, whose actions show: chat, item.
     hover_msg: Option<(String, usize)>,
-    /// Runs of tool calls shown expanded (collapsed to one line otherwise): chat/first item.
+    /// Runs of tool calls and collapsed system messages shown expanded (collapsed to one line otherwise).
     open_tools: HashSet<String>,
     /// The user message being edited in place: chat, item.
     editing: Option<(String, usize)>,
@@ -1616,8 +1616,14 @@ fn message(s: &State, key: &str, chat: &Chat, i: usize, ends: &Ends, k: &Kit, da
     let item = &chat.items[i];
     let hovered = !touch && s.hover_msg.as_ref().is_some_and(|(c, j)| c == key && *j == i);
     let rewrite = s.h.can_rewrite(key);
+    let is_cron_chat = s.h.row(key).is_some_and(is_cron);
+    let is_first_user = chat.items[..i].iter().all(|it| !matches!(it, Item::User { .. }));
     let wrapper = match item {
         Item::User { .. } if s.editing.as_ref().is_some_and(|(c, j)| c == key && *j == i) => return edit_card(s, k).key(format!("msg/{key}/{i}")),
+        Item::User { text: t, files, .. } if files.is_empty() && system_message_summary(t, is_cron_chat, is_first_user).is_some() => {
+            let label = system_message_summary(t, is_cron_chat, is_first_user).unwrap();
+            system_message_view(s, key, i, label, t, k, !touch)
+        }
         Item::User { .. } => {
             let mut line = row().w_full().justify_end().gap(6.0);
             if hovered && rewrite {
@@ -1631,6 +1637,10 @@ fn message(s: &State, key: &str, chat: &Chat, i: usize, ends: &Ends, k: &Kit, da
                 );
             }
             line.child(item_view(key, i, item, &s.downloads, s.downloads_rev, k, dark, !touch))
+        }
+        Item::Notice(t) if notice_collapse_summary(t).is_some() => {
+            let label = notice_collapse_summary(t).unwrap();
+            system_message_view(s, key, i, label, t, k, !touch)
         }
         Item::Assistant { streaming: false, text: t } if ends.ends.contains(&i) => {
             let show = hovered || ends.last == Some(i);
@@ -1766,12 +1776,14 @@ fn disclosure_label(
 ) -> El {
     let c = &k.c;
     let mut r = row()
+        .min_w(0.0)
+        .shrink()
         .gap(5.0)
         .center_y()
         .px(4.0)
         .py(2.0)
         .radius(6.0)
-        .child(text(label).font(k.ty.small_medium).color(c.text_muted).truncate());
+        .child(text(label.clone()).font(k.ty.small_medium).color(c.text_muted).truncate().shrink());
     if expandable {
         let arrow = rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, 11.0)
             .key(format!("{toggle_id}/arrow"))
@@ -1779,6 +1791,9 @@ fn disclosure_label(
             .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
             .rotate_motion(rune::Curve::tween(0.18, rune::Easing::EASE_OUT));
         r = r
+            .key(format!("{toggle_id}/toggle"))
+            .role("button")
+            .label(label)
             .hover_fill(c.hover)
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1790,6 +1805,231 @@ fn disclosure_label(
             .child(arrow);
     }
     r
+}
+
+/// Extracts an integer exit code from phrases like `"exit code 0"` or `"exit status 1"`.
+fn extract_exit_code(low: &str) -> Option<i32> {
+    for needle in ["exit code ", "exit status ", "exit_code=", "exit_code: "] {
+        if let Some(pos) = low.find(needle) {
+            let rest = low[pos + needle.len()..].trim_start();
+            let mut end = 0;
+            for (idx, ch) in rest.char_indices() {
+                if ch.is_ascii_digit() || (idx == 0 && ch == '-') {
+                    end = idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if end > 0 {
+                if let Ok(code) = rest[..end].parse::<i32>() {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn background_process_label(low: &str) -> String {
+    if low.contains("completed normally") || extract_exit_code(low) == Some(0) {
+        "Background process · completed".into()
+    } else if low.contains("timed out") || low.contains("timeout") {
+        "Background process · timed out".into()
+    } else if low.contains("killed") || low.contains("terminated") || low.contains("stopped") {
+        "Background process · stopped".into()
+    } else if let Some(code) = extract_exit_code(low) {
+        format!("Background process · exit code {code}")
+    } else if low.contains("failed") || low.contains("error") {
+        "Background process · failed".into()
+    } else if low.contains("completed") || low.contains("finished") {
+        "Background process · completed".into()
+    } else {
+        "Background process notice".into()
+    }
+}
+
+/// Returns a concise summary label when a `role: "user"` message is actually an injected system
+/// notice (such as a Hermes background-process notification or scheduled cron job prompt) that
+/// should render collapsed by default with an expand toggle.
+pub(crate) fn system_message_summary(text: &str, is_cron_chat: bool, is_first_user: bool) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars = trimmed.chars().count();
+    let lines = trimmed.lines().count();
+    let multi_or_long = chars >= 120 || lines >= 2;
+    let low = trimmed.to_ascii_lowercase();
+
+    if low.starts_with("[important:") {
+        if low.contains("background process") {
+            return Some(background_process_label(&low));
+        }
+        if low.contains("scheduled cron job") || low.contains("scheduled job") || low.contains("cron job") {
+            return Some("Scheduled job prompt".into());
+        }
+        if low.contains("background task") {
+            return Some("Background task notice".into());
+        }
+        if low.contains("subagent") || low.contains("delegation") {
+            return Some("Subagent notice".into());
+        }
+        if multi_or_long || is_cron_chat {
+            return Some("System notice".into());
+        }
+        return None;
+    }
+
+    if low.starts_with("[background process") {
+        return Some(background_process_label(&low));
+    }
+    if low.starts_with("[background task") {
+        return Some("Background task notice".into());
+    }
+    if low.starts_with("[scheduled cron")
+        || low.starts_with("[scheduled job")
+        || low.starts_with("[scheduled task")
+        || low.starts_with("[cron job")
+        || low.starts_with("[cron:")
+        || low.starts_with("[cron]")
+    {
+        return Some("Scheduled job prompt".into());
+    }
+    if low.starts_with("[subagent") || low.starts_with("[delegation") {
+        return Some("Subagent notice".into());
+    }
+    if low.starts_with("[system:")
+        || low.starts_with("[system]")
+        || low.starts_with("[system message")
+        || low.starts_with("[system notice")
+        || low.starts_with("[system notification")
+    {
+        if low.contains("background process") {
+            return Some(background_process_label(&low));
+        }
+        if low.contains("scheduled") || low.contains("cron job") {
+            return Some("Scheduled job prompt".into());
+        }
+        return Some("System message".into());
+    }
+    if (low.starts_with("[notification:")
+        || low.starts_with("[notification]")
+        || low.starts_with("[notice:")
+        || low.starts_with("[notice]"))
+        && (chars >= 80 || lines >= 2 || is_cron_chat)
+    {
+        return Some("System notice".into());
+    }
+
+    if low.starts_with("<background-process") || low.starts_with("<background_process") {
+        return Some(background_process_label(&low));
+    }
+    if low.starts_with("<background-task")
+        || low.starts_with("<background_task")
+        || low.starts_with("<task-notification")
+        || low.starts_with("<task_notification")
+    {
+        return Some("Background task notice".into());
+    }
+    if low.starts_with("<cron-job")
+        || low.starts_with("<cron_job")
+        || low.starts_with("<scheduled-job")
+        || low.starts_with("<scheduled_job")
+    {
+        return Some("Scheduled job prompt".into());
+    }
+    if low.starts_with("<system-reminder")
+        || low.starts_with("<system_reminder")
+        || low.starts_with("<system-message")
+        || low.starts_with("<system_message")
+        || low.starts_with("<system-notification")
+        || low.starts_with("<system_notification")
+        || low.starts_with("<system>")
+    {
+        return Some("System message".into());
+    }
+
+    if is_cron_chat && is_first_user && (chars >= 80 || lines >= 2) {
+        return Some("Scheduled job prompt".into());
+    }
+
+    None
+}
+
+/// Returns a summary label when an `Item::Notice` is long enough to collapse by default.
+pub(crate) fn notice_collapse_summary(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() < 120 && trimmed.lines().count() < 3 {
+        return None;
+    }
+    if let Some(label) = system_message_summary(trimmed, false, false) {
+        return Some(label);
+    }
+    let first = trimmed.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("System notice");
+    if first.chars().count() > 52 {
+        Some(format!("{}…", first.chars().take(51).collect::<String>().trim_end()))
+    } else {
+        Some(first.to_owned())
+    }
+}
+
+/// A collapsed-by-default system message (background-process notification, scheduled job prompt,
+/// or long system notice) with an inline chevron that reveals the full text in a rounded card.
+fn system_message_view(
+    s: &State,
+    key: &str,
+    i: usize,
+    label: String,
+    body_text: &str,
+    k: &Kit,
+    select: bool,
+) -> El {
+    let c = &k.c;
+    let id = format!("sys/{key}/{i}");
+    let open = s.open_tools.contains(&id);
+    let mark = row()
+        .size(14.0, 14.0)
+        .center()
+        .child(el().size(6.0, 6.0).radius(3.0).fill(c.text_faint));
+    let header = row()
+        .key(format!("{id}/head"))
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(mark)
+        .child(disclosure_label(id.clone(), label, open, true, k));
+    let mut block = col()
+        .key(format!("item/{key}/{i}"))
+        .w_full()
+        .gap(6.0)
+        .child(header);
+    if open {
+        let content = text(body_text.trim().to_owned())
+            .font(k.ty.small)
+            .color(c.text_muted)
+            .wrap()
+            .wrap_anywhere()
+            .selectable(select);
+        let card = col()
+            .key(format!("{id}/card"))
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .transition(details_card_transition())
+            .transition_motion(
+                rune::Curve::tween(0.22, rune::Easing::EASE_OUT),
+                rune::Curve::tween(0.16, rune::Easing::EASE_IN),
+            )
+            .child(content);
+        block = block.child(card);
+    }
+    block
 }
 
 /// Wraps `details` in the rounded card that smoothly unfurls downward on open and tucks back up on close.
@@ -3764,11 +4004,18 @@ fn message_menu(s: &State, mut menu: rune_kit::Menu) -> rune_kit::Menu {
         };
         let (k1, k2) = (key.clone(), key.clone());
         match chat.items.get(i) {
-            Some(Item::User { text, .. }) => {
-                menu = menu
-                    .item(copy(text))
-                    .item(MenuItem::new("Edit").disabled(!rewrite).on_select(move |s: &mut State| s.start_edit(&k1, i)))
-                    .item(MenuItem::new("Rewind to here").disabled(!rewrite).on_select(move |s: &mut State| s.rewind_to(&k2, i)));
+            Some(Item::User { text, files, .. }) => {
+                let is_cron_chat = s.h.row(&key).is_some_and(is_cron);
+                let is_first_user = chat.items[..i].iter().all(|it| !matches!(it, Item::User { .. }));
+                let is_system = files.is_empty() && system_message_summary(text, is_cron_chat, is_first_user).is_some();
+                menu = menu.item(copy(text));
+                if !is_system {
+                    menu = menu.item(MenuItem::new("Edit").disabled(!rewrite).on_select(move |s: &mut State| s.start_edit(&k1, i)));
+                }
+                menu = menu.item(MenuItem::new("Rewind to here").disabled(!rewrite).on_select(move |s: &mut State| s.rewind_to(&k2, i)));
+            }
+            Some(Item::Notice(text)) => {
+                menu = menu.item(copy(text));
             }
             Some(Item::Assistant { text, .. }) => {
                 let later = chat.turns_through(i) < chat.turns();
