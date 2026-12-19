@@ -288,9 +288,7 @@ impl State {
             cache::clear(path);
         }
         self.h.sessions.clear();
-        self.h.archived_sessions.clear();
-        self.h.archived_loaded = false;
-        self.h.archived_loading = false;
+        self.h.clear_archived();
         self.h.chats.clear();
         self.h.selected = None;
         self.h.listed_once = false;

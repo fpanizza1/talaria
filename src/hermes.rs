@@ -515,8 +515,9 @@ enum Pending {
     StopWork { chat: String, command: String, replying: bool },
     /// A page of `/api/sessions`, for each chat's last activity time.
     Activity(usize),
-    /// A page of `/api/sessions?archived=only`, for the sidebar's Archive folder.
-    ArchivedList(usize),
+    /// A page of `/api/sessions?archived=only`, staged until the last page arrives so the
+    /// sidebar's Archive folder never flashes partial page counts mid-refresh.
+    ArchivedList { offset: usize, rows: Vec<SessionRow>, started_seq: u64 },
     CronList,
     CronAct(String),
     CronAdd,
@@ -718,6 +719,11 @@ pub struct Hermes {
     pub archived_loaded: bool,
     pub archived_loading: bool,
     archived_dirty: bool,
+    /// Optimistic archive/restore overrides kept across in-flight `ArchivedList` fetches:
+    /// `(archived, settled_seq)` where `settled_seq` is set once the archive RPC succeeds so only
+    /// a refresh started *after* it can drop the override.
+    archived_keep: HashMap<String, (bool, Option<u64>)>,
+    archived_mutation_seq: u64,
     /// Each chat's last real activity (Unix seconds): its last message, or a turn seen here.
     activity: HashMap<String, f64>,
     /// Message counts at the last listing, to notice chats that got new messages.
@@ -932,6 +938,8 @@ impl Hermes {
             archived_loaded: false,
             archived_loading: false,
             archived_dirty: false,
+            archived_keep: HashMap::new(),
+            archived_mutation_seq: 0,
             activity: HashMap::new(),
             seen_counts: HashMap::new(),
             listed_once: false,
@@ -1016,6 +1024,14 @@ impl Hermes {
         self.archived_sessions.iter().any(|r| r.id == id)
     }
 
+    pub fn clear_archived(&mut self) {
+        self.archived_sessions.clear();
+        self.archived_loaded = false;
+        self.archived_loading = false;
+        self.archived_dirty = false;
+        self.archived_keep.clear();
+    }
+
     /// Loads archived chats from `/api/sessions?archived=only` (100 per page, up to 300).
     pub fn refresh_archived(&mut self) {
         if self.conn != Conn::Connected {
@@ -1026,12 +1042,12 @@ impl Hermes {
             return;
         }
         self.archived_loading = true;
-        self.load_archived(0);
+        self.load_archived(0, Vec::new(), self.archived_mutation_seq);
     }
 
-    fn load_archived(&mut self, offset: usize) {
+    fn load_archived(&mut self, offset: usize, rows: Vec<SessionRow>, started_seq: u64) {
         let path = format!("/api/sessions?archived=only&limit=100&offset={offset}&order=recent");
-        self.http("GET", path, None, Pending::ArchivedList(offset), None);
+        self.http("GET", path, None, Pending::ArchivedList { offset, rows, started_seq }, None);
     }
 
     // ---------------------------------------------------------------- user actions
@@ -1689,6 +1705,10 @@ impl Hermes {
     /// Archives (hides, keeping its messages) or restores a chat.
     pub fn set_archived(&mut self, id: &str, archived: bool) {
         self.send_archive(id, archived, None, false);
+        self.archived_keep.insert(id.to_owned(), (archived, None));
+        if self.archived_loading {
+            self.archived_dirty = true;
+        }
         if archived {
             self.list_keep.remove(id);
             let moved = self.sessions.iter().position(|r| r.id == id).map(|i| self.sessions.remove(i));
@@ -1715,6 +1735,10 @@ impl Hermes {
                     self.sessions.push(row);
                     self.sort_sessions();
                 }
+            }
+            if self.list_inflight {
+                self.list_dirty = true;
+                self.list_keep.insert(id.to_owned());
             }
             self.toast = None;
         }
@@ -2376,6 +2400,7 @@ impl Hermes {
                 }
                 self.archived_loading = false;
                 self.archived_dirty = false;
+                self.archived_keep.clear();
                 if self.cron.loaded {
                     self.cron_refresh();
                 }
@@ -2665,9 +2690,17 @@ impl Hermes {
                     row.title = title;
                 }
             }
-            Pending::Archive { id, .. } => {
+            Pending::Archive { id, archived, .. } => {
                 if let (Some(rev), Some(c)) = (r.get("revision").and_then(Value::as_i64), self.chats.get_mut(&id)) {
                     c.revision = Some(rev);
+                }
+                if !self.pending.values().any(|p| matches!(p, Pending::Archive { id: pid, .. } if pid == &id)) {
+                    if let Some(entry) = self.archived_keep.get_mut(&id) {
+                        if entry.0 == archived {
+                            self.archived_mutation_seq += 1;
+                            entry.1 = Some(self.archived_mutation_seq);
+                        }
+                    }
                 }
                 self.refresh_list();
                 self.refresh_archived();
@@ -2684,13 +2717,10 @@ impl Hermes {
                     self.load_activity(offset + 100);
                 }
             }
-            Pending::ArchivedList(offset) => {
-                let rows = r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
-                if offset == 0 {
-                    self.archived_sessions.clear();
-                }
-                let mut seen: std::collections::HashSet<String> = self.archived_sessions.iter().map(|r| r.id.clone()).collect();
-                for row in &rows {
+            Pending::ArchivedList { offset, mut rows, started_seq } => {
+                let page = r.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+                let mut seen: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+                for row in &page {
                     let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
                     if let Some(t) = row.get("last_activity_at").and_then(Value::as_f64) {
                         let e = self.activity.entry(id.to_owned()).or_insert(t);
@@ -2702,7 +2732,7 @@ impl Hermes {
                     let preview = non_empty(str_of(row, "preview"))
                         .or_else(|| non_empty(str_of(row, "first_message")))
                         .unwrap_or_default();
-                    self.archived_sessions.push(SessionRow {
+                    rows.push(SessionRow {
                         id: id.to_owned(),
                         title: str_of(row, "title"),
                         preview,
@@ -2711,10 +2741,27 @@ impl Hermes {
                         message_count: row.get("message_count").and_then(Value::as_u64).unwrap_or(0),
                     });
                 }
-                self.sort_archived();
-                if rows.len() == 100 && offset + 100 < 300 {
-                    self.load_archived(offset + 100);
+                if page.len() == 100 && offset + 100 < 300 {
+                    self.load_archived(offset + 100, rows, started_seq);
                 } else {
+                    self.archived_keep.retain(|_, (_, settled)| !settled.is_some_and(|seq| seq <= started_seq));
+                    if !self.archived_keep.is_empty() {
+                        let prev = std::mem::take(&mut self.archived_sessions);
+                        for (id, (want_archived, _)) in &self.archived_keep {
+                            if *want_archived {
+                                if !seen.contains(id) {
+                                    if let Some(row) = prev.iter().find(|r| &r.id == id) {
+                                        seen.insert(id.clone());
+                                        rows.push(row.clone());
+                                    }
+                                }
+                            } else {
+                                rows.retain(|r| &r.id != id);
+                            }
+                        }
+                    }
+                    self.archived_sessions = rows;
+                    self.sort_archived();
                     self.archived_loading = false;
                     self.archived_loaded = true;
                     if self.archived_dirty {
@@ -3156,12 +3203,15 @@ impl Hermes {
                         return self.send_archive(&id, archived, Some(rev), true);
                     }
                 }
+                if !self.pending.values().any(|p| matches!(p, Pending::Archive { id: pid, .. } if pid == &id)) {
+                    self.archived_keep.remove(&id);
+                }
                 self.toast(format!("Couldn't {} the chat: {msg}", if archived { "archive" } else { "restore" }), true);
                 self.refresh_list();
                 self.refresh_archived();
             }
             Pending::Activity(_) => {} // the list keeps the backend's order
-            Pending::ArchivedList(_) => {
+            Pending::ArchivedList { .. } => {
                 self.archived_loading = false;
                 self.archived_loaded = true;
                 self.archived_dirty = false;
@@ -4091,5 +4141,133 @@ mod tests {
         });
         assert!(!h.archived_loading);
         assert!(h.is_archived("a1"));
+    }
+
+    fn archived_page(start: usize, count: usize) -> Value {
+        let sessions: Vec<Value> = (start..start + count)
+            .map(|i| json!({"id": format!("a{i}"), "title": format!("Archived {i}"), "source": "tui", "started_at": (1000 - i) as f64, "message_count": 2}))
+            .collect();
+        json!({"sessions": sessions})
+    }
+
+    #[test]
+    fn archived_list_stages_pages_until_complete_without_flashing_partial_counts() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.conn = Conn::Connected;
+
+        // Initial 3-page load (205 chats): archived_sessions stays empty until page 3 lands.
+        h.refresh_archived();
+        let p0 = h.last_id();
+        h.on_inbound(Inbound::Http { id: p0, result: Some(Ok(archived_page(0, 100))) });
+        assert!(h.archived_sessions.is_empty(), "page 0 must not publish a partial 100-row list");
+        assert!(h.archived_loading);
+
+        let p1 = h.last_id();
+        h.on_inbound(Inbound::Http { id: p1, result: Some(Ok(archived_page(100, 100))) });
+        assert!(h.archived_sessions.is_empty(), "page 1 must not publish a partial 200-row list");
+        assert!(h.archived_loading);
+
+        let p2 = h.last_id();
+        h.on_inbound(Inbound::Http { id: p2, result: Some(Ok(archived_page(200, 5))) });
+        assert_eq!(h.archived_sessions.len(), 205);
+        assert!(!h.archived_loading);
+        assert!(h.archived_loaded);
+
+        // Subsequent refresh (206 chats): previous 205 stays intact across pages 0 and 1.
+        h.refresh_archived();
+        let r0 = h.last_id();
+        h.on_inbound(Inbound::Http { id: r0, result: Some(Ok(archived_page(0, 100))) });
+        assert_eq!(h.archived_sessions.len(), 205, "refresh page 0 must not clear existing archived list");
+
+        let r1 = h.last_id();
+        h.on_inbound(Inbound::Http { id: r1, result: Some(Ok(archived_page(100, 100))) });
+        assert_eq!(h.archived_sessions.len(), 205, "refresh page 1 must keep existing archived list until complete");
+
+        let r2 = h.last_id();
+        h.on_inbound(Inbound::Http { id: r2, result: Some(Ok(archived_page(200, 6))) });
+        assert_eq!(h.archived_sessions.len(), 206);
+        assert!(!h.archived_loading);
+    }
+
+    #[test]
+    fn archived_list_error_on_later_page_preserves_existing_list() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.conn = Conn::Connected;
+        h.archived_loaded = true;
+        h.archived_sessions = (0..150)
+            .map(|i| SessionRow { id: format!("a{i}"), title: format!("Archived {i}"), preview: String::new(), source: "tui".into(), started_at: 100.0, message_count: 2 })
+            .collect();
+
+        h.refresh_archived();
+        let p0 = h.last_id();
+        h.on_inbound(Inbound::Http { id: p0, result: Some(Ok(archived_page(0, 100))) });
+        let p1 = h.last_id();
+        h.on_inbound(Inbound::Http { id: p1, result: Some(Err("timeout".into())) });
+
+        assert_eq!(h.archived_sessions.len(), 150, "a mid-pagination failure must keep the previous complete archive list");
+        assert!(!h.archived_loading);
+    }
+
+    #[test]
+    fn optimistic_archive_and_restore_survive_inflight_archived_refresh() {
+        let mut h = Hermes::new(Net::start(|_| {}));
+        h.conn = Conn::Connected;
+        h.archived_loaded = true;
+        h.sessions = vec![
+            SessionRow { id: "s1".into(), title: "Active".into(), preview: String::new(), source: "tui".into(), started_at: 500.0, message_count: 2 },
+        ];
+        h.archived_sessions = vec![
+            SessionRow { id: "a1".into(), title: "Old archived".into(), preview: String::new(), source: "tui".into(), started_at: 100.0, message_count: 2 },
+        ];
+
+        // Start a refresh BEFORE archiving s1.
+        h.refresh_archived();
+        let stale_req = h.last_id();
+
+        h.set_archived("s1", true);
+        let archive_rpc = h.last_id();
+        assert!(h.is_archived("s1"));
+        assert_eq!(h.archived_sessions.len(), 2);
+
+        // Archive RPC settles quickly while the older ArchivedList is still in flight.
+        reply(&mut h, archive_rpc, json!({"ok": true}));
+
+        // The older ArchivedList returns only a1 (pre-archive snapshot): s1 must stay archived.
+        h.on_inbound(Inbound::Http {
+            id: stale_req,
+            result: Some(Ok(json!({"sessions": [{"id": "a1", "title": "Old archived", "source": "tui", "started_at": 100, "message_count": 2}]}))),
+        });
+        assert!(h.is_archived("s1"), "stale ArchivedList must not drop a newly archived chat");
+        assert_eq!(h.archived_sessions.len(), 2);
+        assert!(h.archived_loading, "follow-up refresh started after stale ArchivedList finished");
+
+        // Follow-up refresh (started after archive settled) confirms both chats and clears keep.
+        let fresh_req = h.last_id();
+        h.on_inbound(Inbound::Http {
+            id: fresh_req,
+            result: Some(Ok(json!({"sessions": [
+                {"id": "s1", "title": "Active", "source": "tui", "started_at": 500, "message_count": 2},
+                {"id": "a1", "title": "Old archived", "source": "tui", "started_at": 100, "message_count": 2}
+            ]}))),
+        });
+        assert_eq!(h.archived_sessions.len(), 2);
+        assert!(h.archived_keep.is_empty());
+
+        // Same for restore while a refresh is in flight.
+        h.refresh_archived();
+        let stale_restore_req = h.last_id();
+        h.set_archived("a1", false);
+        assert!(!h.is_archived("a1"));
+        assert_eq!(h.archived_sessions.len(), 1);
+
+        h.on_inbound(Inbound::Http {
+            id: stale_restore_req,
+            result: Some(Ok(json!({"sessions": [
+                {"id": "s1", "title": "Active", "source": "tui", "started_at": 500, "message_count": 2},
+                {"id": "a1", "title": "Old archived", "source": "tui", "started_at": 100, "message_count": 2}
+            ]}))),
+        });
+        assert!(!h.is_archived("a1"), "stale ArchivedList must not flash a restored chat back into Archive");
+        assert_eq!(h.archived_sessions.len(), 1);
     }
 }
