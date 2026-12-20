@@ -1925,4 +1925,156 @@ mod tests {
         tap(&mut rt, (x + w * 0.5, y + h * 0.5));
         assert!(!rt.state.cfg.has_hidden_models());
     }
+
+    #[test]
+    fn push_open_known_chat_resumes_immediately_and_lands_on_fresh_transcript() {
+        let mut rt = desktop(exchanges);
+        // Put a stale cached transcript into `s2` (listed in `sessions`, not resumed yet).
+        rt.update(|s, _| {
+            let mut cached = crate::hermes::Chat::default();
+            cached.cached = true;
+            cached.items = vec![
+                crate::hermes::Item::User { text: "old question".into(), row_id: None, files: Vec::new() },
+                crate::hermes::Item::Assistant { text: "old cached reply".into(), streaming: false },
+            ];
+            s.h.chats.insert("s2".into(), cached);
+        });
+        settle(&mut rt);
+
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.open_pushed(crate::PendingOpen::Chat("s2".into())));
+        settle(&mut rt);
+
+        // Opened immediately without waiting for `session.list`; no `pending_open` left behind.
+        assert_eq!(rt.state.h.selected.as_deref(), Some("s2"));
+        assert!(rt.state.pending_open.is_none());
+        let sent = calls(&rt, from);
+        let resume_pos = sent
+            .iter()
+            .position(|(_, m, p)| m == "session.resume" && p["session_id"] == "s2")
+            .expect("session.resume sent immediately for known chat");
+        let list_pos = sent
+            .iter()
+            .position(|(_, m, _)| m == "session.list")
+            .expect("refresh_list still requested");
+        assert!(resume_pos < list_pos, "session.resume goes out before session.list: {sent:?}");
+        // Cached stale items must not consume the scroll landing while resume is still in flight.
+        assert!(rt.state.land.as_ref().is_some_and(|(id, _)| id == "s2"), "landing waits for fresh transcript");
+
+        // Fresh transcript arrives with the finished response -> renders and consumes landing.
+        let resume_id = sent[resume_pos].0;
+        let list_id = sent[list_pos].0;
+        answer(
+            &mut rt,
+            resume_id,
+            json!({
+                "session_id": "rt-2",
+                "messages": [
+                    {"role": "user", "text": "old question", "row_id": 1},
+                    {"role": "assistant", "text": "old cached reply", "row_id": 2},
+                    {"role": "user", "text": "finish the task", "row_id": 3},
+                    {"role": "assistant", "text": "All done with the fresh reply!", "row_id": 4},
+                ]
+            }),
+        );
+        assert!(rt.state.land.is_none(), "landing fires once the fresh transcript arrives");
+        assert_eq!(rt.state.landed.as_deref(), Some("s2"));
+        let shows_fresh = rt
+            .elements()
+            .into_iter()
+            .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains("All done with the fresh reply!")));
+        assert!(shows_fresh, "fresh finished response is visible");
+
+        // User navigates to `s3` before `session.list` finishes: completing the listing must NOT
+        // re-open `s2` or override navigation.
+        rt.update(|s, _| s.open(Some("s3".into())));
+        answer(&mut rt, list_id, json!({"sessions": []}));
+        let stored_id = rt.state.h.last_id();
+        answer(
+            &mut rt,
+            stored_id,
+            json!({"sessions": [
+                {"id": "s2", "title": "Grocery list for the week", "source": "telegram", "started_at": 10, "message_count": 4},
+                {"id": "s3", "title": "", "preview": "summarise today's #general", "source": "discord", "started_at": 5, "message_count": 2},
+            ]}),
+        );
+        rt.update(|s, _| s.post_notices_when_focused(false));
+        assert_eq!(rt.state.h.selected.as_deref(), Some("s3"), "later listing does not override user navigation");
+    }
+
+    #[test]
+    fn push_open_unknown_chat_waits_for_listing_then_opens() {
+        let mut rt = desktop(exchanges);
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.open_pushed(crate::PendingOpen::Chat("brand-new".into())));
+        settle(&mut rt);
+
+        assert_eq!(rt.state.h.selected.as_deref(), Some("s1"), "unknown chat stays on current chat until listed");
+        assert!(rt.state.pending_open.is_some());
+        let sent = calls(&rt, from);
+        assert!(sent.iter().all(|(_, m, _)| m != "session.resume"), "no resume before unknown chat is listed");
+        let list_id = sent.iter().find(|(_, m, _)| m == "session.list").expect("refresh_list sent").0;
+
+        answer(&mut rt, list_id, json!({"sessions": []}));
+        let stored_id = rt.state.h.last_id();
+        let before_resume = rt.state.h.sent.len();
+        answer(
+            &mut rt,
+            stored_id,
+            json!({"sessions": [
+                {"id": "brand-new", "title": "Fresh chat", "source": "telegram", "started_at": 500, "message_count": 2}
+            ]}),
+        );
+        rt.update(|s, _| s.post_notices_when_focused(false));
+        assert_eq!(rt.state.h.selected.as_deref(), Some("brand-new"));
+        assert!(rt.state.pending_open.is_none());
+        let after = calls(&rt, before_resume);
+        assert!(
+            after.iter().any(|(_, m, p)| m == "session.resume" && p["session_id"] == "brand-new"),
+            "unknown chat resumes once listing includes it: {after:?}"
+        );
+    }
+
+    #[test]
+    fn push_open_on_cold_start_resumes_notified_chat_first_on_connect() {
+        let net = crate::net::Net::start(|_| {});
+        let mut rt = Runtime::new(
+            crate::new_state(net, crate::config::Config::default()),
+            crate::view,
+            (393.0, 873.0),
+            Env::new(true, 2.75),
+        );
+        // Simulate cold start after `load_cache(true)`: disconnected, cached sessions loaded, `s1` selected.
+        rt.update(|s, _| {
+            s.h.sessions = vec![
+                crate::hermes::SessionRow { id: "s1".into(), title: "Previous".into(), preview: String::new(), source: "gui".into(), started_at: 200.0, message_count: 2 },
+                crate::hermes::SessionRow { id: "s2".into(), title: "Notified".into(), preview: String::new(), source: "gui".into(), started_at: 300.0, message_count: 2 },
+            ];
+            s.open(Some("s1".into()));
+            // Notification tapped before the socket connects.
+            s.open_pushed(crate::PendingOpen::Chat("s2".into()));
+        });
+        assert_eq!(rt.state.h.selected.as_deref(), Some("s2"));
+        assert!(rt.state.pending_open.is_none());
+        assert!(rt.state.h.sent.is_empty(), "nothing sent while still disconnected");
+
+        // Once connected, `s2` is resumed immediately, ahead of `session.list`.
+        rt.update(|s, _| {
+            s.on_inbound(Inbound::Connected);
+        });
+        let sent = calls(&rt, 0);
+        let resume_pos = sent
+            .iter()
+            .position(|(_, m, p)| m == "session.resume" && p["session_id"] == "s2")
+            .expect("notified chat resumed on connect");
+        let list_pos = sent
+            .iter()
+            .position(|(_, m, _)| m == "session.list")
+            .expect("session.list sent on connect");
+        assert!(resume_pos < list_pos, "session.resume for notified chat runs before session.list: {sent:?}");
+        assert!(
+            !sent.iter().any(|(_, m, p)| m == "session.resume" && p["session_id"] == "s1"),
+            "previous cached chat s1 is not resumed instead of s2"
+        );
+    }
 }

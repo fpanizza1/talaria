@@ -60,7 +60,7 @@ fn when(t: f64) -> String {
 
 /// What a tapped notification opens.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-enum PendingOpen {
+pub(crate) enum PendingOpen {
     /// A chat, by stored or runtime session id.
     Chat(String),
     /// The latest run of a scheduled task, by name.
@@ -510,6 +510,7 @@ impl State {
     }
 
     fn open(&mut self, id: Option<String>) {
+        self.pending_open = None;
         self.editing = None;
         self.hover_msg = None;
         // On a phone, opening a chat is for reading it: the keyboard stays down until the
@@ -638,11 +639,27 @@ impl State {
         if focused { Vec::new() } else { notices }
     }
 
-    /// A notification was tapped: open what it names after the next listing (it may be newer than
-    /// the list on screen, or the app just started).
+    /// A notification was tapped: if the chat is already known locally (from the cache or a
+    /// previous listing), open it right away so `session.resume` starts immediately (or runs
+    /// first on `Connected` during a cold start) instead of waiting for a `session.list`
+    /// roundtrip. Still refresh the listing so the sidebar stays up to date; unknown chats and
+    /// cron runs wait for the newer listing as before.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    fn open_pushed(&mut self, what: PendingOpen) {
-        self.pending_open = Some((what, self.h.list_seq));
+    pub(crate) fn open_pushed(&mut self, what: PendingOpen) {
+        match what {
+            PendingOpen::Chat(id) => {
+                if let Some(stored) = self.h.known_chat(&id) {
+                    self.pending_open = None;
+                    self.open(Some(stored));
+                    self.h.refresh_list();
+                    return;
+                }
+                self.pending_open = Some((PendingOpen::Chat(id), self.h.list_seq));
+            }
+            PendingOpen::Cron(job) => {
+                self.pending_open = Some((PendingOpen::Cron(job), self.h.list_seq));
+            }
+        }
         self.h.refresh_list();
     }
 
@@ -2287,13 +2304,14 @@ fn card(k: &Kit) -> El {
     col().w_full().gap(10.0).padding(14.0).radius(10.0).fill(k.c.layer_01).border(1.0, k.c.border_base)
 }
 
-/// Once the row the opened chat lands on mounts, scrolls its transcript so the row's top shows
-/// at the top of the view, where the body's padding would put a first message. Later passes
-/// leave the reader's scroll alone.
-fn land_on(row: El, chat: &str, target: Option<String>) -> El {
-    let Some(target) = target else { return row };
+/// A zero-height mount trigger that scrolls an opened chat's transcript so `target`'s top shows
+/// at the top of the view, where the body's padding would put a first message. Emitted only once
+/// the fresh (non-cached, non-loading) transcript is present so cached items don't consume the
+/// landing before `session.resume` delivers the latest reply.
+fn land_trigger(chat: &str, target: String) -> El {
     let chat = chat.to_owned();
-    row.on_mount(move |s: &mut State, tx: &mut Tx| {
+    let key = format!("land/{chat}/{target}");
+    el().key(key).h(0.0).on_mount(move |s: &mut State, tx: &mut Tx| {
         if s.land.as_ref().is_none_or(|(id, _)| *id != chat) {
             return;
         }
@@ -2318,13 +2336,18 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
         }
         Some(chat) if !chat.items.is_empty() || chat.rewinding => {
             let ends = exchange_ends(chat);
-            // Where a just-opened chat lands: an unread chat on the start of its latest reply
-            // (the first row after the last user message), any other on its newest message.
-            let land = s.land.as_ref().filter(|(id, _)| *id == key).map(|&(_, unread)| {
-                let last = chat.items.len() - 1;
-                let reply = chat.items.iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |u| (u + 1).min(last));
-                if unread { reply } else { chat.items.iter().rposition(|i| matches!(i, Item::Assistant { .. })).unwrap_or(last) }
-            });
+            // Where a just-opened chat lands once its fresh transcript is ready: an unread chat
+            // on the start of its latest reply (the first row after the last user message), any
+            // other on its newest message.
+            let land = (!chat.cached && !chat.loading)
+                .then(|| {
+                    s.land.as_ref().filter(|(id, _)| *id == key).map(|&(_, unread)| {
+                        let last = chat.items.len() - 1;
+                        let reply = chat.items.iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |u| (u + 1).min(last));
+                        if unread { reply } else { chat.items.iter().rposition(|i| matches!(i, Item::Assistant { .. })).unwrap_or(last) }
+                    })
+                })
+                .flatten();
             // While a turn is running, fold any trailing tool run right into the animated mascot
             // activity block so the chat shows one clean friendly status + expandable details.
             let trailing_start = if chat.running {
@@ -2337,6 +2360,7 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
                 chat.items.len()
             };
             // Any run of one or more tool calls folds behind a friendly word + expandable details.
+            let mut land_target: Option<String> = None;
             let mut i = 0;
             while i < trailing_start {
                 let end = (i..trailing_start)
@@ -2344,14 +2368,21 @@ fn chat_pane(s: &State, k: &Kit, dark: bool, touch: bool, layer: &mut Vec<El>) -
                     .unwrap_or(trailing_start);
                 if end > i {
                     let group = tool_group(s, &key, chat, i, end, k, dark, touch);
-                    let target = land.filter(|t| (i..end).contains(t)).map(|_| format!("tools/{key}/{i}"));
-                    body = body.child(land_on(group, &key, target));
+                    if land.is_some_and(|t| (i..end).contains(&t)) {
+                        land_target = Some(format!("tools/{key}/{i}"));
+                    }
+                    body = body.child(group);
                     i = end;
                 } else {
-                    let target = (land == Some(i)).then(|| format!("item/{key}/{i}"));
-                    body = body.child(land_on(message(s, &key, chat, i, &ends, k, dark, touch), &key, target));
+                    if land == Some(i) {
+                        land_target = Some(format!("item/{key}/{i}"));
+                    }
+                    body = body.child(message(s, &key, chat, i, &ends, k, dark, touch));
                     i += 1;
                 }
+            }
+            if let Some(target) = land_target {
+                body = body.child(land_trigger(&key, target));
             }
             if chat.rewinding {
                 body = body.child(
