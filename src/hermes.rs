@@ -3869,6 +3869,162 @@ fn tool_args_context(args: Option<&Value>) -> String {
     String::new()
 }
 
+/// Removes all `<tag>...</tag>` (or `<tag ...>...</tag>`) blocks, case-insensitively.
+fn strip_xml_blocks(s: &str, tag: &str) -> (String, bool) {
+    let open = format!("<{}", tag.to_ascii_lowercase());
+    let close = format!("</{}>", tag.to_ascii_lowercase());
+    let low = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    let mut removed = false;
+    while let Some(rel) = low[cursor..].find(&open) {
+        let start = cursor + rel;
+        let after_tag = start + open.len();
+        let valid_open = match low.as_bytes().get(after_tag) {
+            Some(b'>') => Some(after_tag + 1),
+            Some(b) if b.is_ascii_whitespace() => low[after_tag..].find('>').map(|i| after_tag + i + 1),
+            _ => None,
+        };
+        let Some(body_start) = valid_open else {
+            out.push_str(&s[cursor..after_tag]);
+            cursor = after_tag;
+            continue;
+        };
+        if let Some(close_rel) = low[body_start..].find(&close) {
+            out.push_str(&s[cursor..start]);
+            cursor = body_start + close_rel + close.len();
+            removed = true;
+        } else {
+            out.push_str(&s[cursor..]);
+            cursor = s.len();
+            break;
+        }
+    }
+    if cursor < s.len() {
+        out.push_str(&s[cursor..]);
+    }
+    (out, removed)
+}
+
+/// Extracts a file basename from a standalone Hermes attachment hint line such as
+/// `[Image attached at: /path/to/upload.jpg]`, `[Audio attached at: ...]`,
+/// `[Video attached at: ...]`, or `[The user attached an image: ...]`.
+fn parse_attachment_hint(line: &str) -> Option<String> {
+    let t = line.trim();
+    if !t.starts_with('[') || !t.ends_with(']') {
+        return None;
+    }
+    let inner = &t[1..t.len() - 1];
+    let low = inner.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "image attached at:",
+        "audio attached at:",
+        "video attached at:",
+        "file attached at:",
+        "document attached at:",
+        "the user attached an image:",
+        "the user attached a file:",
+        "the user attached an audio:",
+        "the user attached a video:",
+    ];
+    for prefix in PREFIXES {
+        if low.starts_with(prefix) {
+            let raw_path = inner[prefix.len()..].trim();
+            let raw_path = raw_path
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| raw_path.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(raw_path)
+                .trim();
+            if raw_path.is_empty() {
+                return None;
+            }
+            let base = raw_path
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(raw_path)
+                .trim();
+            return (!base.is_empty()).then(|| base.to_owned());
+        }
+    }
+    None
+}
+
+/// Cleans a stored user message for display: parses standalone attachment hint lines into
+/// `files` (basenames), optionally strips injected scaffolding (`<memory-context>...</memory-context>`,
+/// the `Talaria file sending: ...` hint paragraph, and standalone `[screenshot]` lines), and
+/// preserves the remaining user text and paragraph breaks.
+fn clean_user_message(raw: &str, strip_scaffolding: bool) -> (String, Vec<String>) {
+    let (work, mut removed_any) = if strip_scaffolding {
+        strip_xml_blocks(raw, "memory-context")
+    } else {
+        (raw.to_owned(), false)
+    };
+    let mut files = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_talaria_hint = false;
+
+    for line in work.lines() {
+        let trimmed = line.trim();
+        if in_talaria_hint {
+            if trimmed.is_empty() {
+                in_talaria_hint = false;
+                kept.push(line);
+                continue;
+            }
+            if parse_attachment_hint(trimmed).is_none()
+                && !trimmed.eq_ignore_ascii_case("[screenshot]")
+            {
+                removed_any = true;
+                continue;
+            }
+            in_talaria_hint = false;
+        }
+        if let Some(name) = parse_attachment_hint(trimmed) {
+            files.push(name);
+            removed_any = true;
+            continue;
+        }
+        if strip_scaffolding {
+            if trimmed.eq_ignore_ascii_case("[screenshot]") {
+                removed_any = true;
+                continue;
+            }
+            if trimmed.to_ascii_lowercase().starts_with("talaria file sending:") {
+                in_talaria_hint = true;
+                removed_any = true;
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+
+    if !removed_any {
+        return (raw.to_owned(), files);
+    }
+
+    let first = kept.iter().position(|l| !l.trim().is_empty());
+    let last = kept.iter().rposition(|l| !l.trim().is_empty());
+    let text = match (first, last) {
+        (Some(s), Some(e)) => {
+            let mut out: Vec<&str> = Vec::with_capacity(e - s + 1);
+            let mut prev_blank = false;
+            for &l in &kept[s..=e] {
+                let blank = l.trim().is_empty();
+                if blank && prev_blank {
+                    continue;
+                }
+                out.push(l);
+                prev_blank = blank;
+            }
+            out.join("\n")
+        }
+        _ => String::new(),
+    };
+    (text, files)
+}
+
 /// A stored transcript as chat items.
 fn transcript(messages: &[Value]) -> Vec<Item> {
     let mut items = Vec::with_capacity(messages.len());
@@ -3877,12 +4033,12 @@ fn transcript(messages: &[Value]) -> Vec<Item> {
     let mut call_meta: HashMap<String, (String, String)> = HashMap::new();
     for m in messages {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-        let text = match (m.get("text"), m.get("content")) {
-            (Some(Value::String(t)), _) => t.clone(),
-            (_, Some(Value::String(c))) => c.clone(),
-            (_, Some(Value::Array(parts))) => parts
+        let text = match (m.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()), m.get("content")) {
+            (Some(t), _) => t.to_owned(),
+            (None, Some(Value::String(c))) => c.clone(),
+            (None, Some(Value::Array(parts))) => parts
                 .iter()
-                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .filter_map(|p| p.as_str().or_else(|| p.get("text").and_then(Value::as_str)))
                 .collect::<Vec<_>>()
                 .join("\n"),
             _ => String::new(),
@@ -3911,7 +4067,28 @@ fn transcript(messages: &[Value]) -> Vec<Item> {
             }
         }
         match role {
-            "user" if !text.trim().is_empty() => items.push(Item::User { text, row_id: m.get("row_id").and_then(Value::as_i64), files: Vec::new() }),
+            "user" => {
+                let typed_ask = m
+                    .get("display_metadata")
+                    .and_then(|dm| dm.get("typed_ask"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let (clean_text, mut files) = match typed_ask {
+                    Some(ta) => clean_user_message(ta, false),
+                    None => clean_user_message(&text, true),
+                };
+                if typed_ask.is_some() && files.is_empty() && !text.is_empty() {
+                    let (_, fallback_files) = clean_user_message(&text, true);
+                    files = fallback_files;
+                }
+                if !clean_text.trim().is_empty() || !files.is_empty() {
+                    items.push(Item::User {
+                        text: clean_text,
+                        row_id: m.get("row_id").and_then(Value::as_i64),
+                        files,
+                    });
+                }
+            }
             "assistant" if !text.trim().is_empty() => items.push(Item::Assistant { text, streaming: false }),
             "tool" => {
                 let id = non_empty(str_of(m, "tool_call_id"))
@@ -4000,6 +4177,106 @@ mod tests {
             if id == "call_1" && name == "terminal" && context == "df -h"));
         assert!(matches!(&items[2], Item::Tool { id, name, summary, .. }
             if id == "call_2" && name == "read_file" && summary == "line 1"));
+    }
+
+    #[test]
+    fn transcript_uses_typed_ask_and_extracts_attachment_chips() {
+        let raw_content = "forgot to attatch\n\n[Image attached at: /home/admin/.hermes/cache/documents/native-inputs/abc/upload_mrmln6bf.jpg]\n[screenshot]\nTalaria file sending: you are connected to the Talaria app, which supports inline file downloads. When the user asks you to send or share a file (or when delivering a generated file), write MEDIA:/absolute/path/to/file inline (or quote paths with spaces: MEDIA:\"/absolute/path/with spaces.pdf\"). Talaria replaces MEDIA:<path> with a clickable file icon and filename that downloads straight to the client. Use normal plain text or backticks when only mentioning paths in prose.";
+        let msgs = vec![
+            // With display_metadata.typed_ask (exact Hermes 1.0 session.resume shape).
+            json!({
+                "role": "user",
+                "row_id": 42,
+                "content": raw_content,
+                "display_metadata": {
+                    "typed_ask": "forgot to attatch\n\n[Image attached at: /home/admin/.hermes/cache/documents/native-inputs/abc/upload_mrmln6bf.jpg]"
+                }
+            }),
+            // Same raw content WITHOUT display_metadata.typed_ask (fallback stripping).
+            json!({
+                "role": "user",
+                "row_id": 43,
+                "content": raw_content
+            }),
+            // Array-of-parts multimodal content without typed_ask.
+            json!({
+                "role": "user",
+                "row_id": 44,
+                "content": [
+                    {"type": "text", "text": raw_content},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}
+                ]
+            }),
+        ];
+        let items = transcript(&msgs);
+        assert_eq!(items.len(), 3);
+        for (idx, expected_row) in [(0, 42), (1, 43), (2, 44)] {
+            match &items[idx] {
+                Item::User { text, row_id, files } => {
+                    assert_eq!(text, "forgot to attatch", "item {idx} text");
+                    assert_eq!(*row_id, Some(expected_row));
+                    assert_eq!(files, &["upload_mrmln6bf.jpg"], "item {idx} files");
+                }
+                _ => panic!("expected Item::User at {idx}"),
+            }
+        }
+    }
+
+    #[test]
+    fn transcript_strips_memory_context_and_parses_all_attachment_variants() {
+        let msgs = vec![
+            // Memory context block + multi-paragraph user text + multiple attachment hint forms + Talaria hint.
+            json!({
+                "role": "user",
+                "content": "<memory-context>\nUser prefers Rust.\n\nProject lives in /home/admin/Projects/talaria.\n</memory-context>\n\nFirst paragraph.\n\nSecond paragraph.\n\n[Audio attached at: /tmp/voice note.m4a]\n[Video attached at: C:\\Users\\fede\\demo.mp4]\n[The user attached an image: /home/admin/shot.png]\n[screenshot]\n\nTalaria file sending: you are connected to the Talaria app, which supports inline file downloads."
+            }),
+            // Attachment-only user row (no typed text left after stripping).
+            json!({
+                "role": "user",
+                "content": "[Image attached at: /tmp/only-photo.jpg]\n[screenshot]\nTalaria file sending: you are connected to the Talaria app."
+            }),
+            // typed_ask without attachment hint still picks up attachment chip from content.
+            json!({
+                "role": "user",
+                "content": "look at this\n\n[Image attached at: /tmp/from-content.png]\n[screenshot]",
+                "display_metadata": {"typed_ask": "look at this"}
+            }),
+            // Normal user message stays completely intact.
+            json!({
+                "role": "user",
+                "content": "Just a normal message.\n\nWith two paragraphs."
+            }),
+        ];
+        let items = transcript(&msgs);
+        assert_eq!(items.len(), 4);
+        match &items[0] {
+            Item::User { text, files, .. } => {
+                assert_eq!(text, "First paragraph.\n\nSecond paragraph.");
+                assert_eq!(files, &["voice note.m4a", "demo.mp4", "shot.png"]);
+            }
+            _ => panic!("expected Item::User at 0"),
+        }
+        match &items[1] {
+            Item::User { text, files, .. } => {
+                assert_eq!(text, "");
+                assert_eq!(files, &["only-photo.jpg"]);
+            }
+            _ => panic!("expected Item::User at 1"),
+        }
+        match &items[2] {
+            Item::User { text, files, .. } => {
+                assert_eq!(text, "look at this");
+                assert_eq!(files, &["from-content.png"]);
+            }
+            _ => panic!("expected Item::User at 2"),
+        }
+        match &items[3] {
+            Item::User { text, files, .. } => {
+                assert_eq!(text, "Just a normal message.\n\nWith two paragraphs.");
+                assert!(files.is_empty());
+            }
+            _ => panic!("expected Item::User at 3"),
+        }
     }
 
     #[test]
