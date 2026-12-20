@@ -1829,26 +1829,69 @@ fn extract_exit_code(low: &str) -> Option<i32> {
 }
 
 fn background_process_label(low: &str) -> String {
-    if low.contains("completed normally") || extract_exit_code(low) == Some(0) {
-        "Background process · completed".into()
-    } else if low.contains("timed out") || low.contains("timeout") {
-        "Background process · timed out".into()
-    } else if low.contains("killed") || low.contains("terminated") || low.contains("stopped") {
-        "Background process · stopped".into()
-    } else if let Some(code) = extract_exit_code(low) {
-        format!("Background process · exit code {code}")
-    } else if low.contains("failed") || low.contains("error") {
-        "Background process · failed".into()
-    } else if low.contains("completed") || low.contains("finished") {
-        "Background process · completed".into()
-    } else {
-        "Background process notice".into()
+    let head = low.lines().next().unwrap_or(low);
+    if head.contains("heartbeat") {
+        return "Background process · heartbeat".into();
     }
+    if head.contains("matched watch pattern") || head.contains("watch pattern") {
+        return "Background process · watch match".into();
+    }
+    if head.contains("marked lost") {
+        return "Background process · lost".into();
+    }
+    if head.contains("results arrived") {
+        return "Background process notice".into();
+    }
+    for scope in [head, low] {
+        if scope.contains("completed normally") || extract_exit_code(scope) == Some(0) {
+            return "Background process · completed".into();
+        }
+        if scope.contains("timed out") || scope.contains("timeout") {
+            return "Background process · timed out".into();
+        }
+        if scope.contains("killed") || scope.contains("terminated") || scope.contains("stopped") {
+            return "Background process · stopped".into();
+        }
+        if let Some(code) = extract_exit_code(scope) {
+            return format!("Background process · exit code {code}");
+        }
+        if scope.contains("failed") || scope.contains("error") {
+            return "Background process · failed".into();
+        }
+        if scope.contains("completed") || scope.contains("finished") {
+            return "Background process · completed".into();
+        }
+    }
+    "Background process notice".into()
+}
+
+fn async_delegation_label(low: &str) -> String {
+    let head = low.lines().next().unwrap_or(low);
+    if head.contains("task failed") {
+        return "Subagent notice · failed".into();
+    }
+    if head.contains("batch complete") {
+        if low.contains("--- error ---") {
+            return "Subagent notice · failed".into();
+        }
+        return "Subagent notice · batch complete".into();
+    }
+    if let Some(status_line) = low.lines().map(str::trim).find(|l| l.starts_with("status:")) {
+        let status = status_line["status:".len()..].trim().split_whitespace().next().unwrap_or("");
+        match status {
+            "completed" | "success" => return "Subagent notice · completed".into(),
+            "failed" | "error" | "rejected" => return "Subagent notice · failed".into(),
+            "timeout" | "stalled" => return "Subagent notice · timed out".into(),
+            "interrupted" | "cancelled" => return "Subagent notice · stopped".into(),
+            _ => {}
+        }
+    }
+    "Subagent notice".into()
 }
 
 /// Returns a concise summary label when a `role: "user"` message is actually an injected system
-/// notice (such as a Hermes background-process notification or scheduled cron job prompt) that
-/// should render collapsed by default with an expand toggle.
+/// notice (such as a Hermes background-process notification, async delegation notice, or
+/// scheduled cron job prompt) that should render collapsed by default with an expand toggle.
 pub(crate) fn system_message_summary(text: &str, is_cron_chat: bool, is_first_user: bool) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1858,6 +1901,10 @@ pub(crate) fn system_message_summary(text: &str, is_cron_chat: bool, is_first_us
     let lines = trimmed.lines().count();
     let multi_or_long = chars >= 120 || lines >= 2;
     let low = trimmed.to_ascii_lowercase();
+
+    if low.starts_with("[async delegation") {
+        return Some(async_delegation_label(&low));
+    }
 
     if low.starts_with("[important:") {
         if low.contains("background process") {
@@ -1871,6 +1918,9 @@ pub(crate) fn system_message_summary(text: &str, is_cron_chat: bool, is_first_us
         }
         if low.contains("subagent") || low.contains("delegation") {
             return Some("Subagent notice".into());
+        }
+        if low.contains("watch pattern") || low.contains("watch overflow") || low.contains("watch disabled") {
+            return Some("Background process · watch notice".into());
         }
         if multi_or_long || is_cron_chat {
             return Some("System notice".into());
@@ -1890,8 +1940,12 @@ pub(crate) fn system_message_summary(text: &str, is_cron_chat: bool, is_first_us
         || low.starts_with("[cron job")
         || low.starts_with("[cron:")
         || low.starts_with("[cron]")
+        || low.starts_with("[current run time:")
     {
         return Some("Scheduled job prompt".into());
+    }
+    if low.starts_with("cronjob response:") && (chars >= 80 || lines >= 2 || is_cron_chat) {
+        return Some("Scheduled job notice".into());
     }
     if low.starts_with("[subagent") || low.starts_with("[delegation") {
         return Some("Subagent notice".into());
@@ -1901,6 +1955,10 @@ pub(crate) fn system_message_summary(text: &str, is_cron_chat: bool, is_first_us
         || low.starts_with("[system message")
         || low.starts_with("[system notice")
         || low.starts_with("[system notification")
+        || low.starts_with("[system note:")
+        || low.starts_with("[system note]")
+        || low.starts_with("[runtime note:")
+        || low.starts_with("[runtime note]")
     {
         if low.contains("background process") {
             return Some(background_process_label(&low));
@@ -1908,6 +1966,15 @@ pub(crate) fn system_message_summary(text: &str, is_cron_chat: bool, is_first_us
         if low.contains("scheduled") || low.contains("cron job") {
             return Some("Scheduled job prompt".into());
         }
+        return Some("System message".into());
+    }
+    if low.starts_with("[context compaction")
+        || low.starts_with("[context summary]")
+        || low.starts_with("[prior context")
+        || low.starts_with("[planning state preserved")
+        || low.starts_with("[your active task list")
+        || low.starts_with("[worktree isolation]")
+    {
         return Some("System message".into());
     }
     if (low.starts_with("[notification:")

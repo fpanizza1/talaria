@@ -1725,6 +1725,54 @@ mod tests {
         let bg_timeout = "[IMPORTANT: Background process proc_5678 timed out after 300s.\nCommand: cargo build]";
         assert_eq!(system_message_summary(bg_timeout, false, false).as_deref(), Some("Background process · timed out"));
 
+        let bg_heartbeat = "[Background process proc_abc heartbeat #2 — still running after 2m (next in 60s when there is new output).\nCommand: cargo build\nOutput since last heartbeat:\nerror: retrying step (exit code 0)]";
+        assert_eq!(system_message_summary(bg_heartbeat, false, false).as_deref(), Some("Background process · heartbeat"));
+
+        let bg_watch = "[IMPORTANT: Background process proc_abc matched watch pattern \"READY\".\nCommand: npm run dev\nMatched output:\nServer READY]";
+        assert_eq!(system_message_summary(bg_watch, false, false).as_deref(), Some("Background process · watch match"));
+
+        let bg_lost = "[IMPORTANT: Background process proc_abc marked lost because the process backend disappeared (exit code ?).\nCommand: sleep 60]";
+        assert_eq!(system_message_summary(bg_lost, false, false).as_deref(), Some("Background process · lost"));
+
+        let bg_batch = "[IMPORTANT: 3 background processes completed. Treat these results as one batch and give one consolidated response.]";
+        assert_eq!(system_message_summary(bg_batch, false, false).as_deref(), Some("Background process · completed"));
+
+        let bg_folded = "[IMPORTANT: 2 background process results arrived while this session was busy.]";
+        assert_eq!(system_message_summary(bg_folded, false, false).as_deref(), Some("Background process notice"));
+
+        let bg_watch_disabled = "[IMPORTANT: Watch disabled for proc_abc after exceeding the rate limit.]";
+        assert_eq!(system_message_summary(bg_watch_disabled, false, false).as_deref(), Some("Background process · watch notice"));
+
+        let deleg_complete = "[ASYNC DELEGATION COMPLETE — deleg_34c1cb93]\nA background subagent you dispatched earlier has finished.\n\nDispatched: 2026-12-20 16:00:00 (2m ago)\nOriginal goal: Run nightly check\nRole: cron_run   Model: deepseek-v4-flash\nStatus: completed   API calls: 150   Duration: 120s\n--- RESULT ---\nAll green.";
+        assert_eq!(system_message_summary(deleg_complete, false, false).as_deref(), Some("Subagent notice · completed"));
+
+        let deleg_failed = "[ASYNC DELEGATION COMPLETE — deleg_deadbeef]\nA background subagent you dispatched earlier has finished.\n\nRole: leaf   Model: deepseek-v4-flash\nStatus: failed   Duration: 12s\n--- RESULT ---\nboom";
+        assert_eq!(system_message_summary(deleg_failed, false, false).as_deref(), Some("Subagent notice · failed"));
+
+        let deleg_batch = "[ASYNC DELEGATION BATCH COMPLETE — deleg_batch1]\nA background fan-out unit you dispatched earlier — 3 subagent(s) — has finished.";
+        assert_eq!(system_message_summary(deleg_batch, false, false).as_deref(), Some("Subagent notice · batch complete"));
+
+        let deleg_batch_err = "[ASYNC DELEGATION BATCH COMPLETE — deleg_batch2]\nA background fan-out unit you dispatched earlier has finished.\n--- ERROR ---\nThe batch did not complete successfully: boom";
+        assert_eq!(system_message_summary(deleg_batch_err, false, false).as_deref(), Some("Subagent notice · failed"));
+
+        let deleg_task_failed = "[ASYNC DELEGATION TASK FAILED — deleg_batch1, task 1/3]\nOne subagent in a background fan-out you dispatched has failed while its siblings are still running.\nStatus: failed   Duration: 8s";
+        assert_eq!(system_message_summary(deleg_task_failed, false, false).as_deref(), Some("Subagent notice · failed"));
+
+        let sys_note = "[System note: The previous turn was interrupted by restart; the gateway is now back online.]";
+        assert_eq!(system_message_summary(sys_note, false, false).as_deref(), Some("System message"));
+
+        let runtime_note = "[Runtime note: Toolsets narrowed for this turn.]";
+        assert_eq!(system_message_summary(runtime_note, false, false).as_deref(), Some("System message"));
+
+        let compaction = "[CONTEXT COMPACTION — earlier conversation summarized to free context window]";
+        assert_eq!(system_message_summary(compaction, false, false).as_deref(), Some("System message"));
+
+        let cron_runtime = "[CURRENT RUN TIME: Sunday, 2026-12-20 08:00 -03 (UTC-03:00)]\n\nSummarize overnight alerts.";
+        assert_eq!(system_message_summary(cron_runtime, false, false).as_deref(), Some("Scheduled job prompt"));
+
+        let cron_response = "Cronjob Response: Morning briefing\nAll services healthy.";
+        assert_eq!(system_message_summary(cron_response, false, false).as_deref(), Some("Scheduled job notice"));
+
         let cron_preamble = "[IMPORTANT: You are running as a scheduled cron job. There is no user present to answer questions.\n\nSummarize overnight alerts.]";
         assert_eq!(system_message_summary(cron_preamble, true, true).as_deref(), Some("Scheduled job prompt"));
         assert_eq!(system_message_summary(cron_preamble, false, false).as_deref(), Some("Scheduled job prompt"));
