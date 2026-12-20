@@ -218,9 +218,9 @@ fn archive(s: &mut State) {
 }
 
 fn settings(s: &mut State) {
-    s.page = crate::Page::Settings;
-    s.list_open = false;
-    s.form.url = rune::TextEdit::new("http://homelab.lan:9120");
+    connected(s);
+    s.cfg.set_model_visible("anthropic", "claude-haiku-5-5", false);
+    s.open_settings();
 }
 
 /// The chat list as a phone shows it, full screen (`--size 390x844`); wide windows show the demo.
@@ -1849,5 +1849,80 @@ mod tests {
         tap(&mut rt, (x + w * 0.5, y + h * 0.5));
         assert!(rt.presented("sys/c1/6/card").is_some(), "long notice card expands on click");
         assert!(body_text_shown(&rt, "Full audit log attached"), "full notice text reachable when expanded");
+    }
+
+    #[test]
+    fn settings_model_visibility_controls_filter_picker_and_preserve_current_model() {
+        let mut rt = desktop(demo);
+        // `demo` opens chat s1 with model deepseek-flash and loads anthropic (3 models) + deepseek (2 models).
+        assert_eq!(rt.state.h.current_model(), Some(("deepseek".into(), "deepseek-flash".into())));
+
+        // Opening Settings when models aren't loaded yet requests `model.options`.
+        rt.update(|s, _| {
+            s.h.models.loaded = false;
+            s.h.models.loading = false;
+            let before = s.h.sent.len();
+            s.open_settings();
+            assert!(
+                s.h.sent[before..].iter().any(|f| f["method"] == "model.options"),
+                "open_settings triggers load_models when connected and not yet loaded"
+            );
+            s.h.models.loading = false;
+            s.h.models.loaded = true;
+        });
+        settle(&mut rt);
+
+        // Two-column desktop layout renders both provider toggles and indented model toggles.
+        assert!(rt.presented("provider-toggle-anthropic").is_some());
+        assert!(rt.presented("provider-toggle-deepseek").is_some());
+        assert!(rt.presented("model-toggle-anthropic-claude-haiku-5-5").is_some());
+        assert!(rt.presented("model-toggle-deepseek-deepseek-flash").is_some());
+
+        // Toggle off `deepseek` provider (which contains the current chat's model) and `claude-haiku-5-5`.
+        let ([x, y, w, h], _) = rt.presented("provider-toggle-deepseek").unwrap();
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(!rt.state.cfg.is_provider_visible("deepseek"));
+
+        let ([x, y, w, h], _) = rt.presented("model-toggle-anthropic-claude-haiku-5-5").unwrap();
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(rt.state.cfg.is_model_hidden("anthropic", "claude-haiku-5-5"));
+
+        // Back in chat: current model stays `deepseek-flash` even though its provider is hidden;
+        // opening the picker omits deepseek and claude-haiku-5-5.
+        rt.update(|s, _| {
+            s.page = crate::Page::Chat;
+            s.model_menu = true;
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.h.current_model(), Some(("deepseek".into(), "deepseek-flash".into())));
+        let model_label = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("model-label"))
+            .and_then(|e| e.text);
+        assert_eq!(model_label.as_deref(), Some("deepseek-flash"), "composer button keeps current hidden model");
+        assert!(rt.presented("model-anthropic-claude-opus-5-5").is_some());
+        assert!(rt.presented("model-anthropic-claude-sonnet-5-5").is_some());
+        assert!(rt.presented("model-anthropic-claude-haiku-5-5").is_none());
+        assert!(rt.presented("model-deepseek-deepseek-flash").is_none());
+
+        // Hide the remaining provider too -> picker shows the disabled item pointing to Settings.
+        rt.update(|s, _| s.cfg.set_provider_visible("anthropic", false));
+        settle(&mut rt);
+        let has_all_hidden = rt
+            .elements()
+            .into_iter()
+            .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains("All models are hidden")));
+        assert!(has_all_hidden, "picker explains all models are hidden and points to Settings");
+
+        // Return to Settings and press "Show all" -> clears hidden choices.
+        rt.update(|s, _| {
+            s.model_menu = false;
+            s.open_settings();
+        });
+        settle(&mut rt);
+        let ([x, y, w, h], _) = rt.presented("models-show-all").expect("Show all button");
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(!rt.state.cfg.has_hidden_models());
     }
 }

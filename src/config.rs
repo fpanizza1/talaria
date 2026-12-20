@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::hermes::Provider;
 use crate::net::{Access, Auth, Target};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -26,9 +27,79 @@ pub struct Config {
     pub access_secret: String,
     /// `"light"`, `"dark"`, or empty to follow the system.
     pub theme: String,
+    /// Provider slugs hidden from the chat model selector (e.g. `"openrouter"`).
+    pub hidden_providers: Vec<String>,
+    /// Models hidden from the chat model selector, keyed as `"<provider_slug>::<model_id>"`.
+    /// Using `"::"` as separator avoids ambiguity with `'/'` inside aggregator model IDs
+    /// (such as `"openrouter::anthropic/claude-3.5-sonnet"`).
+    pub hidden_models: Vec<String>,
 }
 
 impl Config {
+    /// Unambiguous persistence key for a model under `provider`: `"<provider>::<model>"`.
+    pub fn model_key(provider: &str, model: &str) -> String {
+        format!("{provider}::{model}")
+    }
+
+    /// Whether `provider` (by slug) is shown in the chat model selector.
+    pub fn is_provider_visible(&self, provider: &str) -> bool {
+        !self.hidden_providers.iter().any(|p| p == provider)
+    }
+
+    /// Whether `model` under `provider` is individually hidden (ignoring its provider's toggle).
+    pub fn is_model_hidden(&self, provider: &str, model: &str) -> bool {
+        let key = Self::model_key(provider, model);
+        self.hidden_models.iter().any(|k| k == &key)
+    }
+
+    /// Whether `model` under `provider` appears in the chat model selector.
+    pub fn is_model_visible(&self, provider: &str, model: &str) -> bool {
+        self.is_provider_visible(provider) && !self.is_model_hidden(provider, model)
+    }
+
+    /// Shows or hides an entire provider in the chat model selector.
+    pub fn set_provider_visible(&mut self, provider: &str, visible: bool) {
+        if visible {
+            self.hidden_providers.retain(|p| p != provider);
+        } else if !self.hidden_providers.iter().any(|p| p == provider) {
+            self.hidden_providers.push(provider.to_owned());
+        }
+    }
+
+    /// Shows or hides one model under `provider` in the chat model selector.
+    pub fn set_model_visible(&mut self, provider: &str, model: &str, visible: bool) {
+        let key = Self::model_key(provider, model);
+        if visible {
+            self.hidden_models.retain(|k| k != &key);
+        } else if !self.hidden_models.iter().any(|k| k == &key) {
+            self.hidden_models.push(key);
+        }
+    }
+
+    /// True when any provider or model has been hidden.
+    pub fn has_hidden_models(&self) -> bool {
+        !self.hidden_providers.is_empty() || !self.hidden_models.is_empty()
+    }
+
+    /// Clears all hidden provider and model choices so everything appears in the selector again.
+    pub fn show_all_models(&mut self) {
+        self.hidden_providers.clear();
+        self.hidden_models.clear();
+    }
+
+    /// Filters `providers` for the chat model selector, omitting hidden providers, hidden models,
+    /// and any provider left with no visible models.
+    pub fn visible_providers(&self, providers: &[Provider]) -> Vec<Provider> {
+        providers
+            .iter()
+            .filter(|p| self.is_provider_visible(&p.slug))
+            .filter_map(|p| {
+                let models: Vec<String> = p.models.iter().filter(|m| !self.is_model_hidden(&p.slug, m)).cloned().collect();
+                (!models.is_empty()).then(|| Provider { slug: p.slug.clone(), name: p.name.clone(), models })
+            })
+            .collect()
+    }
+
     /// The chosen colour scheme: the window chrome's, and (resolved against the system's) the kit's.
     pub fn color_scheme(&self) -> rune::ColorScheme {
         match self.theme.as_str() {
@@ -113,5 +184,97 @@ pub fn save(cfg: &Config) {
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, &p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_providers() -> Vec<Provider> {
+        vec![
+            Provider {
+                slug: "anthropic".into(),
+                name: "Anthropic".into(),
+                models: vec!["claude-opus-5-5".into(), "claude-sonnet-5-5".into(), "claude-haiku-5-5".into()],
+            },
+            Provider {
+                slug: "openrouter".into(),
+                name: "OpenRouter".into(),
+                models: vec!["anthropic/claude-3.5-sonnet".into(), "deepseek/deepseek-r1".into()],
+            },
+        ]
+    }
+
+    #[test]
+    fn old_config_json_without_visibility_fields_deserializes_cleanly() {
+        let old_json = r#"{
+            "url": "http://homelab.lan:9120",
+            "mode": "token",
+            "token": "secret",
+            "theme": "dark"
+        }"#;
+        let cfg: Config = serde_json::from_str(old_json).expect("old config deserializes");
+        assert_eq!(cfg.url, "http://homelab.lan:9120");
+        assert_eq!(cfg.theme, "dark");
+        assert!(cfg.hidden_providers.is_empty());
+        assert!(cfg.hidden_models.is_empty());
+        assert!(!cfg.has_hidden_models());
+    }
+
+    #[test]
+    fn visibility_fields_round_trip_through_json() {
+        let mut cfg = Config { url: "http://homelab.lan:9120".into(), ..Default::default() };
+        cfg.set_provider_visible("deepseek", false);
+        cfg.set_provider_visible("deepseek", false); // idempotent
+        cfg.set_model_visible("openrouter", "anthropic/claude-3.5-sonnet", false);
+        cfg.set_model_visible("openrouter", "anthropic/claude-3.5-sonnet", false); // idempotent
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let back: Config = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.hidden_providers, vec!["deepseek"]);
+        assert_eq!(back.hidden_models, vec!["openrouter::anthropic/claude-3.5-sonnet"]);
+        assert!(!back.is_provider_visible("deepseek"));
+        assert!(back.is_provider_visible("openrouter"));
+        assert!(!back.is_model_visible("openrouter", "anthropic/claude-3.5-sonnet"));
+        assert!(back.is_model_visible("openrouter", "deepseek/deepseek-r1"));
+        assert!(back.has_hidden_models());
+    }
+
+    #[test]
+    fn visible_providers_filters_hidden_providers_models_and_all_hidden() {
+        let providers = sample_providers();
+        let mut cfg = Config::default();
+
+        // Default: everything visible.
+        let all = cfg.visible_providers(&providers);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].models.len(), 3);
+        assert_eq!(all[1].models.len(), 2);
+
+        // Hide one model (with a slash in its id) under openrouter: other model remains.
+        cfg.set_model_visible("openrouter", "anthropic/claude-3.5-sonnet", false);
+        let filtered = cfg.visible_providers(&providers);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[1].models, vec!["deepseek/deepseek-r1"]);
+
+        // Hide an entire provider: omitted completely.
+        cfg.set_provider_visible("anthropic", false);
+        let filtered = cfg.visible_providers(&providers);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].slug, "openrouter");
+        assert_eq!(filtered[0].models, vec!["deepseek/deepseek-r1"]);
+
+        // Hide the last remaining visible model: provider group disappears, result is empty.
+        cfg.set_model_visible("openrouter", "deepseek/deepseek-r1", false);
+        assert!(cfg.visible_providers(&providers).is_empty());
+
+        // Show all restores everything.
+        cfg.show_all_models();
+        assert!(!cfg.has_hidden_models());
+        let restored = cfg.visible_providers(&providers);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].models.len(), 3);
+        assert_eq!(restored[1].models.len(), 2);
     }
 }

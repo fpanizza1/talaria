@@ -742,6 +742,23 @@ impl State {
             self.h.market_refresh();
         }
     }
+
+    pub(crate) fn open_settings(&mut self) {
+        self.form = Form::from(&self.cfg);
+        self.page = Page::Settings;
+        self.list_open = false;
+        self.h.retry_push();
+        if self.h.conn == Conn::Connected && (!self.h.models.loaded || self.h.models.error.is_some()) {
+            self.h.load_models();
+        }
+    }
+
+    /// Writes `self.cfg` when running as the real app (headless scenes and tests leave `cache_file` unset).
+    fn save_config(&self) {
+        if self.cache_file.is_some() {
+            config::save(&self.cfg);
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------ sidebar
@@ -1003,12 +1020,7 @@ fn sidebar(s: &State, k: &Kit, dark: bool) -> El {
         .icon(&GEAR)
         .height(SHORT_ROW)
         .selected(s.page == Page::Settings)
-        .on_select(|s: &mut State, _| {
-            s.form = Form::from(&s.cfg);
-            s.page = Page::Settings;
-            s.list_open = false;
-            s.h.retry_push();
-        });
+        .on_select(|s: &mut State, _| s.open_settings());
     if let Some(dot) = dot {
         footer = footer.trailing(el().size(8.0, 8.0).radius(4.0).fill(dot));
     }
@@ -2746,6 +2758,7 @@ fn model_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .shrink();
     let mut menu = rune_kit::Menu::new("model").trigger(trigger).open(s.model_menu).placement(rune_kit::Placement::TopStart).min_width(260.0).max_width(380.0);
     let m = &s.h.models;
+    let visible = s.cfg.visible_providers(&m.providers);
     if let Some(e) = &m.error {
         menu = menu.item(MenuItem::new("Couldn't load the models").description(e.clone()).disabled(true)).item(
             MenuItem::new("Try again").on_select(|s: &mut State| {
@@ -2756,8 +2769,14 @@ fn model_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         menu = menu.item(MenuItem::new("Loading models…").disabled(true));
     } else if m.providers.is_empty() {
         menu = menu.item(MenuItem::new("No providers are set up on this Hermes").disabled(true));
+    } else if visible.is_empty() {
+        menu = menu.item(
+            MenuItem::new("All models are hidden")
+                .description("Manage visible providers and models in Settings")
+                .disabled(true),
+        );
     }
-    for p in &m.providers {
+    for p in &visible {
         menu = menu.group_label(if p.name.is_empty() { p.slug.clone() } else { p.name.clone() });
         for model in &p.models {
             let on = current.as_ref().is_some_and(|(cp, cm)| cm == model && (cp.is_empty() || *cp == p.slug));
@@ -3587,15 +3606,28 @@ fn cron_form(s: &State, k: &Kit) -> El {
 // ------------------------------------------------------------------------------------ settings
 
 fn settings_page(s: &State, k: &Kit) -> El {
-    let mut page = col()
-        .w_full()
-        .max_w(520.0)
-        .gap(28.0)
-        .child(settings_section(k, "Connection", connection_section(s, k)))
-        .child(settings_section(k, "Appearance", appearance_section(s, k)));
-    if s.h.can_push() && s.h.conn == Conn::Connected {
-        page = page.child(settings_section(k, "Notifications", notifications_section(s, k)));
-    }
+    let narrow = s.narrow.get();
+    let show_push = s.h.can_push() && s.h.conn == Conn::Connected;
+    let connection = settings_section(k, "Connection", connection_section(s, k));
+    let appearance = settings_section(k, "Appearance", appearance_section(s, k));
+    let models = settings_section(k, "Chat model selector", models_section(s, k));
+
+    let content = if narrow {
+        let mut one = col().w_full().max_w(640.0).gap(24.0).child(connection).child(appearance);
+        if show_push {
+            one = one.child(settings_section(k, "Notifications", notifications_section(s, k)));
+        }
+        one.child(models)
+    } else {
+        let mut left = col().grow(1.0).min_w(0.0).gap(24.0).child(connection).child(appearance);
+        if show_push {
+            left = left.child(settings_section(k, "Notifications", notifications_section(s, k)));
+        }
+        let right = col().grow(1.0).min_w(0.0).gap(24.0).child(models);
+        row().w_full().max_w(1080.0).gap(24.0).items_start().child(left).child(right)
+    };
+
+    let (px, py) = if narrow { (14.0, 20.0) } else { (28.0, 32.0) };
     // Scrolls: on a phone the form outgrows the screen, more so above the soft keyboard.
     col()
         .key("settings-body")
@@ -3604,7 +3636,7 @@ fn settings_page(s: &State, k: &Kit) -> El {
         .min_h(0.0)
         .items_center()
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(col().w_full().items_center().padding(24.0).pt(40.0).child(page))
+        .child(col().w_full().items_center().px(px).py(py).child(content))
 }
 
 /// A settings category: its heading over a card holding `body`.
@@ -3615,6 +3647,178 @@ fn settings_section(k: &Kit, title: &str, body: El) -> El {
         .gap(8.0)
         .child(text(title.to_owned()).font(k.ty.small_medium).color(c.text_muted).px(4.0))
         .child(col().w_full().gap(8.0).padding(16.0).radius(10.0).fill(c.layer_01).border(1.0, c.border_base).child(body))
+}
+
+/// Controls which providers and models appear in the composer's chat model picker.
+fn models_section(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let m = &s.h.models;
+    let total_models: usize = m.providers.iter().map(|p| p.models.len()).sum();
+    let visible_models: usize = s.cfg.visible_providers(&m.providers).iter().map(|p| p.models.len()).sum();
+
+    let mut header = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Choose which providers and models appear in the chat model picker.")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                )
+                .children((m.loaded && total_models > 0).then(|| {
+                    let count = if visible_models == total_models {
+                        format!("{total_models} models shown")
+                    } else {
+                        format!("{visible_models} of {total_models} models shown")
+                    };
+                    text(count).font(k.ty.small).color(c.text_faint)
+                })),
+        );
+
+    if m.loaded && !m.providers.is_empty() {
+        let mut reset = Button::new("Show all")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small);
+        if s.cfg.has_hidden_models() {
+            reset = reset.on_press(|s: &mut State| {
+                s.cfg.show_all_models();
+                s.save_config();
+            });
+        }
+        header = header.child(reset.build(k).key("models-show-all"));
+    }
+
+    let body = col().w_full().gap(12.0).child(header);
+
+    if s.h.conn != Conn::Connected && !m.loaded {
+        return body.child(
+            text("Connect to Hermes to choose which providers and models are shown.")
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .wrap(),
+        );
+    }
+    if let Some(e) = &m.error {
+        return body
+            .child(text(format!("Couldn't load the models: {e}")).font(k.ty.small).color(c.danger.fg).wrap().selectable(true))
+            .child(
+                row().gap(8.0).child(
+                    Button::new("Try again")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.h.load_models())
+                        .build(k)
+                        .key("models-retry"),
+                ),
+            );
+    }
+    if m.loading || !m.loaded {
+        return body.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .py(6.0)
+                .child(rune_kit::Spinner::new().build(k))
+                .child(text("Loading models…").font(k.ty.small).color(c.text_faint)),
+        );
+    }
+    if m.providers.is_empty() {
+        return body.child(
+            text("No providers are set up on this Hermes.")
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .wrap(),
+        );
+    }
+
+    let mut list = col().w_full().gap(10.0);
+    for (idx, p) in m.providers.iter().enumerate() {
+        let pname = if p.name.is_empty() { p.slug.clone() } else { p.name.clone() };
+        let prov_on = s.cfg.is_provider_visible(&p.slug);
+        let slug_toggle = p.slug.clone();
+
+        let mut heading = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(pname.clone())
+                    .font(k.ty.ui_medium)
+                    .color(if prov_on { c.text_base } else { c.text_faint })
+                    .truncate()
+                    .shrink(),
+            );
+        if !p.slug.is_empty() && p.slug != pname {
+            heading = heading.child(text(p.slug.clone()).font(k.ty.mono).color(c.text_faint).truncate().shrink());
+        }
+
+        let prov_row = row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(heading)
+            .child(
+                Switch::new(prov_on)
+                    .label(format!("Show {pname}"))
+                    .hide_label()
+                    .on_toggle(move |s: &mut State| {
+                        s.cfg.set_provider_visible(&slug_toggle, !prov_on);
+                        s.save_config();
+                    })
+                    .build(k)
+                    .key(format!("provider-toggle-{}", p.slug)),
+            );
+
+        let mut group = col().w_full().gap(6.0);
+        if idx > 0 {
+            group = group.child(el().w_full().h(1.0).fill(c.border_base)).pt(4.0);
+        }
+        group = group.child(prov_row);
+
+        if !p.models.is_empty() {
+            let mut models_col = col().w_full().pl(16.0).gap(4.0);
+            for model in &p.models {
+                let model_on = !s.cfg.is_model_hidden(&p.slug, model);
+                let effective_on = s.cfg.is_model_visible(&p.slug, model);
+                let (slug2, model2) = (p.slug.clone(), model.clone());
+                let mrow = row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .py(2.0)
+                    .child(
+                        text(model.clone())
+                            .font(k.ty.small)
+                            .color(if effective_on { c.text_base } else { c.text_faint })
+                            .truncate()
+                            .shrink()
+                            .grow(1.0),
+                    )
+                    .child(
+                        Switch::new(model_on)
+                            .label(format!("Show {model}"))
+                            .hide_label()
+                            .on_toggle(move |s: &mut State| {
+                                s.cfg.set_model_visible(&slug2, &model2, !model_on);
+                                s.save_config();
+                            })
+                            .build(k)
+                            .key(format!("model-toggle-{}-{model}", p.slug)),
+                    );
+                models_col = models_col.child(mrow);
+            }
+            group = group.child(models_col);
+        }
+        list = list.child(group.key(format!("settings-provider-{}", p.slug)));
+    }
+    body.child(list)
 }
 
 /// The connection's state, as a dot, a line and (when it failed) the reason.
