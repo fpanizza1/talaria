@@ -139,6 +139,8 @@ pub(crate) struct State {
     popups: u64,
     /// A popup just appeared: its number, for `run` to start its timer.
     popup_timer: Option<u64>,
+    /// A sidebar toast awaiting auto-dismiss in headless/test runs: `(toast_id, duration_secs)`.
+    pub(crate) toast_timer: Option<(u64, u64)>,
     /// The highlighted slash completion.
     slash_sel: usize,
     /// Composer text whose completions Escape closed.
@@ -424,6 +426,54 @@ impl State {
         }
     }
 
+    /// Schedules an auto-dismiss timer for any newly shown sidebar toast when running live,
+    /// or stores `(toast_id, duration_secs)` in `self.toast_timer` for headless tests.
+    pub(crate) fn sync_toast_timer(&mut self) {
+        if let Some((id, secs)) = self.h.toast_timer.take() {
+            if let Some(app) = APP.get().cloned() {
+                self.toast_timer = None;
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    app.update(move |s: &mut State, _| s.expire_toast(id));
+                });
+            } else {
+                self.toast_timer = Some((id, secs));
+            }
+        } else if self.h.toast.is_none() {
+            self.toast_timer = None;
+        }
+    }
+
+    /// Shows a sidebar toast and schedules its auto-dismiss timer.
+    pub(crate) fn show_toast(&mut self, text: impl Into<String>, error: bool) {
+        self.h.toast(text, error);
+        self.sync_toast_timer();
+    }
+
+    /// Clears the sidebar toast immediately and invalidates any pending timer.
+    pub(crate) fn dismiss_toast(&mut self) {
+        self.h.dismiss_toast();
+        self.toast_timer = None;
+    }
+
+    /// Expires the sidebar toast with `id` if it is still active; stale ids are ignored.
+    pub(crate) fn expire_toast(&mut self, id: u64) {
+        self.h.expire_toast(id);
+        if self.toast_timer.is_some_and(|(tid, _)| tid == id) {
+            self.toast_timer = None;
+        }
+    }
+
+    pub(crate) fn set_archived(&mut self, id: &str, archived: bool) {
+        self.h.set_archived(id, archived);
+        self.sync_toast_timer();
+    }
+
+    pub(crate) fn rename(&mut self, id: &str, title: &str) {
+        self.h.rename(id, title);
+        self.sync_toast_timer();
+    }
+
     /// Shows a short-lived toast over the chat and schedules its dismissal when running live.
     fn show_popup(&mut self, title: String, detail: String, icon: &'static rune::Icon) {
         self.popups += 1;
@@ -583,6 +633,7 @@ impl State {
 
     pub(crate) fn on_inbound(&mut self, ev: net::Inbound) -> bool {
         let changed = self.h.on_inbound(ev);
+        self.sync_toast_timer();
         if let Some((title, detail, error)) = self.h.flash.take() {
             self.popups += 1;
             let icon = match (error, std::mem::take(&mut self.h.flash_check)) {
@@ -728,7 +779,7 @@ impl State {
             return;
         }
         if !self.h.can_rewrite(chat) {
-            return self.h.toast("Wait for the reply to finish, then rewind", true);
+            return self.show_toast("Wait for the reply to finish, then rewind", true);
         }
         self.editing = None;
         self.h.rewind(chat, keep_turns);
@@ -908,7 +959,7 @@ fn chat_sidebar_row(s: &State, r: &hermes::SessionRow, indented: bool, k: &Kit, 
                 |s: &mut State, _| {
                     if let Some(id) = s.renaming.take() {
                         let title = s.rename.text.clone();
-                        s.h.rename(&id, &title);
+                        s.rename(&id, &title);
                     }
                 },
                 |s: &mut State, _| s.renaming = None,
@@ -1156,12 +1207,19 @@ fn toast(t: &hermes::Toast, k: &Kit) -> El {
             Button::new("Undo")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut State| s.h.set_archived(&id, false))
-                .build(k),
+                .on_press(move |s: &mut State| s.set_archived(&id, false))
+                .build(k)
+                .key("toast-undo"),
         );
     }
     r.child(
-        Button::new("×").variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Dismiss").on_press(|s: &mut State| s.h.toast = None).build(k),
+        Button::new("×")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Dismiss")
+            .on_press(|s: &mut State| s.dismiss_toast())
+            .build(k)
+            .key("toast-dismiss"),
     )
 }
 
@@ -1308,7 +1366,7 @@ fn hermes_update_card(s: &State, k: &Kit) -> Option<El> {
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         tx.copy(cmd.clone());
-                        s.h.toast("Copied update command", false);
+                        s.show_toast("Copied update command", false);
                     })
                     .build(k),
             );
@@ -2823,6 +2881,7 @@ fn model_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             menu = menu.item(MenuItem::new(model.clone()).key(format!("model-{slug}-{model}")).checked(on).on_select(move |s: &mut State| {
                 s.model_menu = false;
                 s.h.pick_model(&slug, &model);
+                s.sync_toast_timer();
             }));
         }
     }
@@ -4185,7 +4244,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .control_size(ControlSize::Small)
             .label(if archived { "Unarchive" } else { "Archive" })
             .help(if archived { "Restore chat from Archive" } else { "Archive chat" })
-            .on_press(move |s: &mut State| s.h.set_archived(&id, !archived))
+            .on_press(move |s: &mut State| s.set_archived(&id, !archived))
             .build(&k)
             .key("archive-chat");
         toolbar = toolbar.trailing(
@@ -4243,7 +4302,7 @@ fn finish(s: &State, cx: &mut Cx<State>, k: &Kit, body: El, mut layer: Vec<El>) 
         menu = menu.item(
             MenuItem::new(if archived { "Unarchive" } else { "Archive" }).on_select(move |s: &mut State| {
                 s.menu = None;
-                s.h.set_archived(&archive_id, !archived);
+                s.set_archived(&archive_id, !archived);
             }),
         );
     } else {
@@ -4423,6 +4482,7 @@ fn new_state(net: Net, cfg: Config) -> State {
         slash_closed: None,
         popups: 0,
         popup_timer: None,
+        toast_timer: None,
         update: Update::None,
         update_hidden: None,
         hermes_update_hidden: None,

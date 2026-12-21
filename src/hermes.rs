@@ -578,8 +578,15 @@ struct Fork {
     retried: bool,
 }
 
+/// Default auto-dismiss delay for sidebar toasts (seconds).
+pub const TOAST_SECS: u64 = 4;
+/// Longer auto-dismiss delay for the "Archived … [Undo]" toast so Undo stays usable.
+pub const UNDO_TOAST_SECS: u64 = 6;
+
 /// A banner at the foot of the sidebar: what just happened, or what went wrong.
 pub struct Toast {
+    /// Monotonic sequence id so an older timer never clears a newer toast.
+    pub id: u64,
     pub text: String,
     pub error: bool,
     /// A chat that "Undo" un-archives.
@@ -751,6 +758,10 @@ pub struct Hermes {
     /// Runtime ids of chats resumed only to be renamed (their history isn't loaded).
     title_runtime: HashMap<String, String>,
     pub toast: Option<Toast>,
+    /// Monotonic counter for `toast` ids so stale timers never clear a newer toast.
+    toast_seq: u64,
+    /// A newly shown toast awaiting an auto-dismiss timer: `(toast_id, duration_secs)`.
+    pub toast_timer: Option<(u64, u64)>,
     /// The query the current results answer, and the hits.
     pub search_query: String,
     pub search_hits: Vec<SearchHit>,
@@ -956,6 +967,8 @@ impl Hermes {
             error_data: Value::Null,
             title_runtime: HashMap::new(),
             toast: None,
+            toast_seq: 0,
+            toast_timer: None,
             search_query: String::new(),
             search_hits: Vec::new(),
             searching: false,
@@ -1657,8 +1670,33 @@ impl Hermes {
 
     // ------------------------------------------------------------ rename, archive, search
 
+    fn show_toast(&mut self, text: impl Into<String>, error: bool, undo_archive: Option<String>) {
+        self.toast_seq += 1;
+        let id = self.toast_seq;
+        let secs = if undo_archive.is_some() { UNDO_TOAST_SECS } else { TOAST_SECS };
+        self.toast = Some(Toast { id, text: text.into(), error, undo_archive });
+        self.toast_timer = Some((id, secs));
+    }
+
     pub fn toast(&mut self, text: impl Into<String>, error: bool) {
-        self.toast = Some(Toast { text: text.into(), error, undo_archive: None });
+        self.show_toast(text, error, None);
+    }
+
+    /// Clears the current sidebar toast immediately and invalidates any pending timer.
+    pub fn dismiss_toast(&mut self) {
+        self.toast_seq += 1;
+        self.toast = None;
+        self.toast_timer = None;
+    }
+
+    /// Expires the toast with `id` if it is still the active toast; older/stale ids are ignored.
+    pub fn expire_toast(&mut self, id: u64) {
+        if self.toast.as_ref().is_some_and(|t| t.id == id) {
+            self.toast = None;
+            if self.toast_timer.is_some_and(|(tid, _)| tid == id) {
+                self.toast_timer = None;
+            }
+        }
     }
 
     /// Renames a chat: `session.mutate` operation `rename` on Hermes 1.0's session socket, or
@@ -1668,6 +1706,7 @@ impl Hermes {
         if title.is_empty() || self.row(id).is_some_and(|r| r.title == title) {
             return;
         }
+        self.dismiss_toast();
         if let Some(row) = self.sessions.iter_mut().find(|r| r.id == id).or_else(|| self.archived_sessions.iter_mut().find(|r| r.id == id)) {
             row.title = title.clone();
         }
@@ -1727,7 +1766,7 @@ impl Hermes {
             if self.selected.as_deref() == Some(id) {
                 self.select(None);
             }
-            self.toast = Some(Toast { text: format!("Archived \u{201c}{title}\u{201d}"), error: false, undo_archive: Some(id.to_owned()) });
+            self.show_toast(format!("Archived \u{201c}{title}\u{201d}"), false, Some(id.to_owned()));
         } else {
             let moved = self.archived_sessions.iter().position(|r| r.id == id).map(|i| self.archived_sessions.remove(i));
             if let Some(row) = moved {
@@ -1740,7 +1779,7 @@ impl Hermes {
                 self.list_dirty = true;
                 self.list_keep.insert(id.to_owned());
             }
-            self.toast = None;
+            self.dismiss_toast();
         }
     }
 

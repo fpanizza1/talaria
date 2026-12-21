@@ -2077,4 +2077,130 @@ mod tests {
             "previous cached chat s1 is not resumed instead of s2"
         );
     }
+
+    #[test]
+    fn sidebar_toast_auto_dismisses_and_newer_toast_survives_stale_timer() {
+        let mut rt = desktop(exchanges);
+        let toast_live = |rt: &Runtime<State>| {
+            rt.elements().into_iter().any(|e| !e.exiting && e.key.as_deref() == Some("toast"))
+        };
+
+        // Archiving shows the Undo toast with the longer 6s timeout.
+        rt.update(|s, _| s.set_archived("s2", true));
+        settle(&mut rt);
+        let (archive_id, archive_secs) = rt.state.toast_timer.expect("archive toast schedules timer");
+        assert_eq!(archive_secs, crate::hermes::UNDO_TOAST_SECS);
+        assert!(rt.state.h.toast.as_ref().is_some_and(|t| t.id == archive_id && t.undo_archive.as_deref() == Some("s2")));
+        assert!(toast_live(&rt), "archive toast is visible in sidebar");
+
+        // A newer toast replaces it with a new id and 4s timeout; firing the older timer does not clear it.
+        rt.update(|s, _| s.show_toast("Copied update command", false));
+        settle(&mut rt);
+        let (newer_id, newer_secs) = rt.state.toast_timer.expect("newer toast schedules timer");
+        assert_eq!(newer_secs, crate::hermes::TOAST_SECS);
+        assert!(newer_id > archive_id);
+        rt.update(|s, _| s.expire_toast(archive_id));
+        settle(&mut rt);
+        assert_eq!(rt.state.h.toast.as_ref().map(|t| t.id), Some(newer_id), "older timer does not clear newer toast");
+        assert!(toast_live(&rt));
+
+        // Firing the newer toast's timer dismisses it cleanly.
+        rt.update(|s, _| s.expire_toast(newer_id));
+        settle(&mut rt);
+        assert!(rt.state.h.toast.is_none());
+        assert!(rt.state.toast_timer.is_none());
+        assert!(!toast_live(&rt), "expired toast is no longer live");
+        for _ in 0..25 {
+            rt.frame(0.016);
+        }
+        assert!(rt.presented("toast").is_none(), "expired toast fades out completely");
+
+        // Navigating away and back does not resurrect an expired toast, nor does a stale timer.
+        rt.update(|s, _| s.open_settings());
+        settle(&mut rt);
+        rt.update(|s, _| s.open(Some("s1".into())));
+        rt.update(|s, _| s.expire_toast(newer_id));
+        settle(&mut rt);
+        assert!(rt.state.h.toast.is_none());
+        assert!(!toast_live(&rt));
+    }
+
+    #[test]
+    fn sidebar_toast_dismiss_undo_and_rename_clear_without_resurrection() {
+        let mut rt = phone_on(exchanges);
+        let toast_live = |rt: &Runtime<State>| {
+            rt.elements().into_iter().any(|e| !e.exiting && e.key.as_deref() == Some("toast"))
+        };
+
+        // Explicit × dismiss clears immediately and invalidates the pending timer.
+        rt.update(|s, _| {
+            s.list_open = true;
+            s.set_archived("s2", true);
+        });
+        settle(&mut rt);
+        let (id1, _) = rt.state.toast_timer.expect("timer scheduled");
+        let ([x, y, w, h], _) = rt.presented("toast-dismiss").expect("dismiss button visible");
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(rt.state.h.toast.is_none(), "× clears toast immediately");
+        assert!(rt.state.toast_timer.is_none(), "× invalidates pending timer");
+        assert!(!toast_live(&rt));
+
+        // Switching to a chat and reopening the list on a phone does not bring the dismissed toast back.
+        rt.update(|s, _| s.open(Some("s1".into())));
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.list_open = true;
+            s.expire_toast(id1);
+        });
+        settle(&mut rt);
+        assert!(rt.state.h.toast.is_none());
+        assert!(!toast_live(&rt));
+
+        // Undo restores the chat and clears the archive toast immediately.
+        rt.update(|s, _| s.set_archived("s3", true));
+        settle(&mut rt);
+        assert!(rt.state.h.is_archived("s3"));
+        let ([x, y, w, h], _) = rt.presented("toast-undo").expect("Undo button visible");
+        tap(&mut rt, (x + w * 0.5, y + h * 0.5));
+        assert!(!rt.state.h.is_archived("s3"), "Undo restores the archived chat");
+        assert!(rt.state.h.toast.is_none(), "Undo clears the toast immediately");
+        assert!(rt.state.toast_timer.is_none());
+        assert!(!toast_live(&rt));
+
+        // Renaming a chat clears a lingering archive toast and completing the rename never resurrects it.
+        rt.update(|s, _| s.set_archived("s4", true));
+        settle(&mut rt);
+        let (stale_id, _) = rt.state.toast_timer.expect("archive toast timer");
+        assert!(toast_live(&rt));
+
+        let from = rt.state.h.sent.len();
+        rt.update(|s, _| s.rename("s3", "Renamed chat"));
+        settle(&mut rt);
+        assert!(rt.state.h.toast.is_none(), "rename clears stale archive toast");
+        assert!(rt.state.toast_timer.is_none());
+        assert!(!toast_live(&rt));
+
+        let rename_id = calls(&rt, from).first().expect("rename RPC sent").0;
+        answer(&mut rt, rename_id, json!({"session_id": "s3", "operation": "rename", "revision": 1, "title": "Renamed chat"}));
+        rt.update(|s, _| s.expire_toast(stale_id));
+        settle(&mut rt);
+        assert!(rt.state.h.toast.is_none(), "completing rename does not resurrect archive toast");
+        assert!(!toast_live(&rt));
+
+        // A stale timer fired after a new error toast appears on a different page cannot clear it.
+        rt.update(|s, _| {
+            s.open_settings();
+            s.show_toast("Couldn't rename: forbidden", true);
+        });
+        let (err_id, err_secs) = rt.state.toast_timer.expect("error toast timer");
+        assert_eq!(err_secs, crate::hermes::TOAST_SECS);
+        rt.update(|s, _| {
+            s.page = crate::Page::Chat;
+            s.list_open = true;
+            s.expire_toast(stale_id);
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.h.toast.as_ref().map(|t| t.id), Some(err_id), "stale timer cannot clear newer error toast after navigation");
+        assert!(toast_live(&rt));
+    }
 }
