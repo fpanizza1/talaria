@@ -243,6 +243,14 @@ impl State {
         }
     }
 
+    /// Cold-start cache restoration: desktop (`reopen = true`) reopens the last selected chat,
+    /// while Android (`reopen = false`) loads the cached list and stays on the conversations panel
+    /// (`list_open = true`, nothing selected) unless a tapped notification opens a chat.
+    pub(crate) fn init_from_cache(&mut self, cache_file: Option<std::path::PathBuf>, reopen: bool) {
+        self.cache_file = cache_file;
+        self.load_cache(reopen);
+    }
+
     /// Shows the cached chat list (and, with `reopen`, reopens the last chat on its cached
     /// transcript) while the backend isn't there yet. A missing or foreign cache shows nothing.
     fn load_cache(&mut self, reopen: bool) {
@@ -4544,9 +4552,10 @@ pub fn run() {
     app.color_scheme(cfg.color_scheme())
     .init(move || {
         let mut s = new_state(net, cfg);
-        // The chats as they were last seen, until the backend answers.
-        s.cache_file = cache::path();
-        s.load_cache(true);
+        // The chats as they were last seen, until the backend answers. On Android, start on the
+        // conversations list rather than reopening the last chat; a tapped notification still
+        // opens its chat via `open_pushed`.
+        s.init_from_cache(cache::path(), !cfg!(target_os = "android"));
         s
     })
     .on_ready(move |_| handle.update(|s, _| s.connect()))

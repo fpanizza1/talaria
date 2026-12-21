@@ -421,6 +421,70 @@ mod tests {
     }
 
     #[test]
+    fn android_cold_start_lands_on_conversations_list_while_notification_and_desktop_open_chat() {
+        let f = TempFile::new("android-cold-start");
+        let c = cfg("127.0.0.1:9", "tok");
+        save(&f.0, &snapshot(&seeded(), &key(&c).unwrap()));
+
+        // Desktop cold start (`reopen = true`) keeps reopening the last selected chat (`a`).
+        let mut desktop = crate::new_state(Net::start(|_| {}), c.clone());
+        desktop.init_from_cache(Some(f.0.clone()), true);
+        assert_eq!(desktop.h.selected.as_deref(), Some("a"));
+        assert!(!desktop.list_open);
+
+        // Android cold start (`reopen = false`): conversations panel stays open, nothing selected,
+        // cached list and transcripts are loaded, and connect does not auto-resume an old chat.
+        let mut phone = crate::new_state(Net::start(|_| {}), c.clone());
+        phone.init_from_cache(Some(f.0.clone()), false);
+        assert!(phone.list_open, "Android cold start keeps conversations list open");
+        assert_eq!(phone.h.selected, None, "no chat is auto-selected on Android cold start");
+        assert_eq!(phone.h.sessions.len(), 2);
+        assert_eq!(phone.h.chats["a"].items.len(), 6, "cached transcript stays ready for tapping");
+        // Verify narrow phone UI renders the conversations list (sidebar) rather than the chat pane.
+        let mut rt = rune::Runtime::new(phone, crate::view, (393.0, 873.0), rune::Env::new(true, 2.75));
+        for _ in 0..3 {
+            rt.frame(0.016);
+        }
+        assert!(rt.presented("settings").is_some(), "sidebar conversations panel is visible on phone cold start");
+        assert!(rt.presented("chat-pane").is_none(), "chat pane is hidden behind conversations panel");
+        rt.update(|s, _| {
+            s.h.chats.get_mut("a").unwrap().unread = true;
+            s.on_inbound(Inbound::Connected);
+        });
+        assert!(rt.state.h.chats["a"].unread, "connecting on list view does not clear unread state");
+        assert!(
+            !rt.state.h.sent.iter().any(|f| f["method"] == "session.resume"),
+            "no unsolicited session.resume when starting on conversations list"
+        );
+        // Tapping a chat from the list opens it normally.
+        rt.update(|s, _| s.open(Some("a".into())));
+        for _ in 0..3 {
+            rt.frame(0.016);
+        }
+        assert!(!rt.state.list_open);
+        assert_eq!(rt.state.h.selected.as_deref(), Some("a"));
+        assert!(rt.presented("chat-pane").is_some(), "tapping a chat shows the chat pane");
+
+        // Notification cold start on Android still overrides the list landing and resumes first on connect.
+        let mut notified = crate::new_state(Net::start(|_| {}), c);
+        notified.init_from_cache(Some(f.0.clone()), false);
+        assert!(notified.list_open && notified.h.selected.is_none());
+        notified.open_pushed(crate::PendingOpen::Chat("b".into()));
+        assert!(!notified.list_open, "tapped notification leaves conversations list");
+        assert_eq!(notified.h.selected.as_deref(), Some("b"));
+        notified.on_inbound(Inbound::Connected);
+        let methods: Vec<(&str, Option<&str>)> = notified
+            .h
+            .sent
+            .iter()
+            .filter_map(|f| Some((f["method"].as_str()?, f["params"]["session_id"].as_str())))
+            .collect();
+        let resume_pos = methods.iter().position(|&(m, sid)| m == "session.resume" && sid == Some("b")).expect("notified chat resumed");
+        let list_pos = methods.iter().position(|&(m, _)| m == "session.list").expect("session.list sent");
+        assert!(resume_pos < list_pos, "notification chat resumes before listing: {methods:?}");
+    }
+
+    #[test]
     fn settings_change_clears_another_servers_cache() {
         let f = TempFile::new("settings");
         let c = cfg("127.0.0.1:9", "tok");
